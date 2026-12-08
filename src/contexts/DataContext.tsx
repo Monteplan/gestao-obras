@@ -189,6 +189,87 @@ interface DataContextType {
 
 const DataContext = createContext<DataContextType | undefined>(undefined);
 
+// Apontamentos oficiais de Out/2026 do Atrium Select (work-1) registrados em 24/11/2026 (50,32% acumulado, +4,10% sobre Set/2026)
+const ATRIUM_OCT_2026_UPDATED_AT = '2026-11-24T20:29:59.323Z';
+
+function buildAtriumOct2026Snapshot(w1InitialStages: Stage[]): Record<string, number> {
+  const octMap: Record<string, number> = {};
+  w1InitialStages.forEach(s => {
+    octMap[s.id] = s.progress_percent || 0;
+  });
+
+  // 02.0 Instalações de Obra (64,36%)
+  octMap['stage-1-2-3'] = 0;
+  octMap['stage-1-2-4'] = 0;
+  octMap['stage-1-2-5'] = 100;
+  octMap['stage-1-2'] = 64.36;
+
+  // 04.0 Administração de Obra (56,75% macro e subetapas)
+  octMap['stage-1-4'] = 56.75;
+  w1InitialStages.forEach(s => {
+    if (s.parent_id === 'stage-1-4') octMap[s.id] = 56.75;
+  });
+
+  // 05.0 Despesas Gerais (58,74% consolidado)
+  w1InitialStages.forEach(s => {
+    if (s.parent_id === 'stage-1-5') octMap[s.id] = 56.75;
+  });
+  octMap['stage-1-5-7'] = 90.91;
+  octMap['stage-1-5-15'] = 100;
+  octMap['stage-1-5'] = 58.74;
+
+  // 09.0 Estrutura (90,40% macro e subetapas)
+  octMap['stage-1-9'] = 90.4;
+  w1InitialStages.forEach(s => {
+    if (s.parent_id === 'stage-1-9') octMap[s.id] = 90.4;
+  });
+
+  // 10.0 Alvenaria (59,13% consolidado)
+  octMap['stage-1-10-2'] = 63.48;
+  octMap['stage-1-10-3'] = 63.48;
+  octMap['stage-1-10-4'] = 63.48;
+  octMap['stage-1-10'] = 59.13;
+
+  // 13.0 Pavimentação (17,72% consolidado)
+  octMap['stage-1-13-8'] = 10;
+  octMap['stage-1-13'] = 17.72;
+
+  // 17.0 Peitoris, Soleiras e Chapim (33,76% consolidado)
+  octMap['stage-1-17-1'] = 77.7;
+  octMap['stage-1-17'] = 33.76;
+
+  // 22.0 Instalações (7,12% consolidado)
+  octMap['stage-1-22-3'] = 13.4;
+  octMap['stage-1-22-7'] = 10.38;
+  octMap['stage-1-22-9'] = 13.4;
+  octMap['stage-1-22'] = 7.12;
+
+  return octMap;
+}
+
+// Detecta o snapshot antigo/corrompido de Out/2026 onde 2026-10 ficou igual ao baseline de Set/2026 (46,22%)
+function isStaleAtriumOct2026Snapshot(
+  octMap?: Record<string, number>,
+  septMap?: Record<string, number>
+): boolean {
+  if (!octMap) return true;
+  if (
+    octMap['stage-1-9'] === 79.92 &&
+    octMap['stage-1-10'] === 45.97 &&
+    octMap['stage-1-22'] === 3.59 &&
+    octMap['stage-1-2'] === 75.36
+  ) {
+    return true;
+  }
+  if (septMap) {
+    const keys = Object.keys(septMap);
+    if (keys.length > 0 && keys.every(k => octMap[k] === septMap[k])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user } = useAuth();
 
@@ -214,16 +295,132 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {}
     return loaded;
   });
-  const [stages, setStages] = useState<Stage[]>(() => {
-    const loaded = loadInitial('stages', INITIAL_STAGES);
+  const [measurementCompetencyByWork, setMeasurementCompetencyByWork] = useState<Record<string, string>>(() => {
+    try {
+      const saved = localStorage.getItem('gestao_obras_measurement_competency');
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return {
+      'work-1': '2026-10',
+      'work-2': '2026-10',
+      'work-3': '2026-10',
+      'work-4': '2026-10',
+      'work-5': '2026-10',
+      'work-6': '2026-10',
+      'work-7': '2026-10',
+    };
+  });
+
+  // Snapshots Mensais de Medição da EAP por Competência ("${workId}::${periodKey}" -> { stageId: progress_percent })
+  const [stageSnapshotsByCompetency, setStageSnapshotsByCompetency] = useState<Record<string, Record<string, number>>>(() => {
+    const baseSnapshots: Record<string, Record<string, number>> = {};
+
+    // 1. Base Oficial Set/2026 (2026-09) e Out/2026 (2026-10) para todas as obras
+    const workIds = Array.from(new Set(INITIAL_STAGES.map(s => s.work_id)));
+    const atriumHistoricalTargets: Record<string, number> = {
+      '2026-04': 34.80,
+      '2026-05': 37.10,
+      '2026-06': 39.45,
+      '2026-07': 41.80,
+      '2026-08': 43.66,
+    };
+
+    let customProgressMap: Record<string, number> = {};
+    let localUpdatedAt = '';
     try {
       const savedMap = localStorage.getItem('gestao_obras_custom_stage_progress');
-      if (savedMap) {
-        const parsedMap = JSON.parse(savedMap);
-        return loaded.map(s => parsedMap[s.id] !== undefined ? { ...s, progress_percent: parsedMap[s.id] } : s);
+      if (savedMap) customProgressMap = JSON.parse(savedMap);
+      localUpdatedAt = localStorage.getItem('gestao_obras_stage_snapshots_updated_at') || '';
+    } catch {}
+
+    workIds.forEach(wId => {
+      const wInitialStages = INITIAL_STAGES.filter(s => s.work_id === wId);
+      const septMap: Record<string, number> = {};
+      let octMap: Record<string, number> = {};
+
+      if (wId === 'work-1') {
+        // Atrium: Set/2026 é o baseline oficial do PCO (46,22%)
+        wInitialStages.forEach(s => {
+          septMap[s.id] = s.progress_percent || 0;
+        });
+        // Out/2026 traz os 16 apontamentos oficiais de 24/11/2026 (50,32%)
+        octMap = buildAtriumOct2026Snapshot(wInitialStages);
+      } else {
+        wInitialStages.forEach(s => {
+          const baseProg = s.progress_percent || 0;
+          const octProg = customProgressMap[s.id] !== undefined ? customProgressMap[s.id] : baseProg;
+          octMap[s.id] = octProg;
+          septMap[s.id] = octProg === 100 ? 100 : Number((octProg * 0.93).toFixed(2));
+        });
+      }
+
+      baseSnapshots[`${wId}::2026-09`] = septMap;
+      baseSnapshots[`${wId}::2026-10`] = octMap;
+
+      // Gera snapshots históricos proporcionais para Abr/26 a Ago/26
+      if (wId === 'work-1') {
+        Object.entries(atriumHistoricalTargets).forEach(([pKey, targetAcc]) => {
+          const factor = targetAcc / 46.2153;
+          const histMap: Record<string, number> = {};
+          wInitialStages.forEach(s => {
+            histMap[s.id] = Number(Math.min(100, (s.progress_percent || 0) * factor).toFixed(2));
+          });
+          baseSnapshots[`work-1::${pKey}`] = histMap;
+        });
+      } else {
+        const otherHistFactors: Record<string, number> = {
+          '2026-05': 0.65,
+          '2026-06': 0.72,
+          '2026-07': 0.79,
+          '2026-08': 0.86,
+        };
+        Object.entries(otherHistFactors).forEach(([pKey, factor]) => {
+          const histMap: Record<string, number> = {};
+          wInitialStages.forEach(s => {
+            const octProg = octMap[s.id] ?? (s.progress_percent || 0);
+            histMap[s.id] = Number(Math.min(100, octProg * factor).toFixed(2));
+          });
+          baseSnapshots[`${wId}::${pKey}`] = histMap;
+        });
+      }
+    });
+
+    try {
+      const savedSnapshotsRaw = localStorage.getItem('gestao_obras_stage_snapshots_by_competency');
+      if (savedSnapshotsRaw) {
+        const parsed = JSON.parse(savedSnapshotsRaw);
+        if (parsed && typeof parsed === 'object') {
+          Object.entries(parsed).forEach(([k, v]) => {
+            if (k.endsWith('_migrated')) return;
+            // Se work-1::2026-10 salvo localmente for o snapshot antigo corrompido (46,22% igual a Set/26) e sem timestamp recente, restaura automaticamente 50,32%
+            if (
+              k === 'work-1::2026-10' &&
+              !localUpdatedAt &&
+              isStaleAtriumOct2026Snapshot(v as Record<string, number>, baseSnapshots['work-1::2026-09'])
+            ) {
+              return;
+            }
+            baseSnapshots[k] = v as Record<string, number>;
+          });
+        }
       }
     } catch {}
-    return loaded;
+
+    return baseSnapshots;
+  });
+
+  const [stages, setStages] = useState<Stage[]>(() => {
+    const loaded = loadInitial('stages', INITIAL_STAGES);
+    return loaded.map(s => {
+      const activeComp = measurementCompetencyByWork[s.work_id] || '2026-10';
+      const snapMap = stageSnapshotsByCompetency[`${s.work_id}::${activeComp}`];
+      if (snapMap && snapMap[s.id] !== undefined) {
+        const pct = snapMap[s.id];
+        const status: Stage['status'] = pct >= 100 ? 'concluida' : pct > 0 ? 'em_andamento' : 'nao_iniciada';
+        return { ...s, progress_percent: pct, status };
+      }
+      return s;
+    });
   });
   const [budgetVersions, setBudgetVersions] = useState<BudgetVersion[]>(() => loadInitial('budget_versions', INITIAL_BUDGET_VERSIONS));
   const [budgetItems, setBudgetItems] = useState<BudgetItem[]>(() => loadInitial('budget_items', INITIAL_BUDGET_ITEMS));
@@ -292,124 +489,6 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   });
   const [inccAdjustments, setInccAdjustments] = useState<BudgetIndexAdjustment[]>(() => loadInitial('incc_adjustments', []));
   const [customDeParaRules, setCustomDeParaRules] = useState<DeParaRule[]>(() => loadInitial('custom_depara_rules', []));
-  const [measurementCompetencyByWork, setMeasurementCompetencyByWork] = useState<Record<string, string>>(() => {
-    try {
-      const saved = localStorage.getItem('gestao_obras_measurement_competency');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return {
-      'work-1': '2026-10',
-      'work-2': '2026-10',
-      'work-3': '2026-10',
-      'work-4': '2026-10',
-      'work-5': '2026-10',
-      'work-6': '2026-10',
-      'work-7': '2026-10',
-    };
-  });
-
-  // Snapshots Mensais de Medição da EAP por Competência ("${workId}::${periodKey}" -> { stageId: progress_percent })
-  const [stageSnapshotsByCompetency, setStageSnapshotsByCompetency] = useState<Record<string, Record<string, number>>>(() => {
-    const baseSnapshots: Record<string, Record<string, number>> = {};
-
-    // 1. Base Oficial Set/2026 (2026-09) para todas as obras a partir do INITIAL_STAGES (PCO Set/26 para Atrium = 46,22%)
-    const workIds = Array.from(new Set(INITIAL_STAGES.map(s => s.work_id)));
-    const atriumHistoricalTargets: Record<string, number> = {
-      '2026-04': 34.80,
-      '2026-05': 37.10,
-      '2026-06': 39.45,
-      '2026-07': 41.80,
-      '2026-08': 43.66,
-    };
-
-    let customProgressMap: Record<string, number> = {};
-    try {
-      const savedMap = localStorage.getItem('gestao_obras_custom_stage_progress');
-      if (savedMap) {
-        customProgressMap = JSON.parse(savedMap);
-      }
-    } catch {}
-
-    workIds.forEach(wId => {
-      const wInitialStages = INITIAL_STAGES.filter(s => s.work_id === wId);
-      const septMap: Record<string, number> = {};
-      const octMap: Record<string, number> = {};
-
-      wInitialStages.forEach(s => {
-        const baseProg = s.progress_percent || 0;
-        if (wId === 'work-1') {
-          // Atrium: Set/2026 é o baseline oficial do PCO (46,22%)
-          septMap[s.id] = baseProg;
-          // Out/2026 traz os apontamentos atualizados na aba Etapas & EAP (ou mantém base se não editada)
-          octMap[s.id] = customProgressMap[s.id] !== undefined ? customProgressMap[s.id] : baseProg;
-        } else {
-          // Demais obras (Unique, Bela Vitta, etc.): Out/2026 é a medição atual e Set/2026 é o fechamento anterior (~93% do acumulado de Out/26)
-          const octProg = customProgressMap[s.id] !== undefined ? customProgressMap[s.id] : baseProg;
-          octMap[s.id] = octProg;
-          septMap[s.id] = octProg === 100 ? 100 : Number((octProg * 0.93).toFixed(2));
-        }
-      });
-
-      baseSnapshots[`${wId}::2026-09`] = septMap;
-      baseSnapshots[`${wId}::2026-10`] = octMap;
-
-      // Gera snapshots históricos proporcionais para Abr/26 a Ago/26
-      if (wId === 'work-1') {
-        Object.entries(atriumHistoricalTargets).forEach(([pKey, targetAcc]) => {
-          const factor = targetAcc / 46.2153;
-          const histMap: Record<string, number> = {};
-          wInitialStages.forEach(s => {
-            histMap[s.id] = Number(Math.min(100, (s.progress_percent || 0) * factor).toFixed(2));
-          });
-          baseSnapshots[`work-1::${pKey}`] = histMap;
-        });
-      } else {
-        const otherHistFactors: Record<string, number> = {
-          '2026-05': 0.65,
-          '2026-06': 0.72,
-          '2026-07': 0.79,
-          '2026-08': 0.86,
-        };
-        Object.entries(otherHistFactors).forEach(([pKey, factor]) => {
-          const histMap: Record<string, number> = {};
-          wInitialStages.forEach(s => {
-            const octProg = octMap[s.id] ?? (s.progress_percent || 0);
-            histMap[s.id] = Number(Math.min(100, octProg * factor).toFixed(2));
-          });
-          baseSnapshots[`${wId}::${pKey}`] = histMap;
-        });
-      }
-    });
-
-    try {
-      const savedSnapshotsRaw = localStorage.getItem('gestao_obras_stage_snapshots_by_competency');
-      if (savedSnapshotsRaw) {
-        const parsed = JSON.parse(savedSnapshotsRaw);
-        if (parsed && typeof parsed === 'object') {
-          Object.assign(baseSnapshots, parsed);
-          // Garante que o snapshot de Out/2026 reflita o gestao_obras_custom_stage_progress caso tenha sido editado antes desta versão
-          if (Object.keys(customProgressMap).length > 0 && !parsed['work-1::2026-10_migrated']) {
-            const w1Initial = INITIAL_STAGES.filter(s => s.work_id === 'work-1');
-            const octMerged: Record<string, number> = { ...(baseSnapshots['work-1::2026-10'] || {}) };
-            w1Initial.forEach(s => {
-              if (customProgressMap[s.id] !== undefined) {
-                octMerged[s.id] = customProgressMap[s.id];
-              }
-            });
-            baseSnapshots['work-1::2026-10'] = octMerged;
-            // Restaura 2026-09 do Atrium para o baseline puro do PCO Set/26 (46,22%)
-            const septPure: Record<string, number> = {};
-            w1Initial.forEach(s => {
-              septPure[s.id] = s.progress_percent || 0;
-            });
-            baseSnapshots['work-1::2026-09'] = septPure;
-          }
-        }
-      }
-    } catch {}
-
-    return baseSnapshots;
-  });
 
   const buildStagesWithSnapshotMap = (
     workStagesList: Stage[],
@@ -508,6 +587,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       recalculateWorkProgress(workId, nextAllStages);
 
       // Persiste a competência selecionada e o progresso ponderado no Supabase Cloud
+      const nowIso = new Date().toISOString();
+      try {
+        localStorage.setItem('gestao_obras_stage_snapshots_updated_at', nowIso);
+      } catch {}
       const targetWorkObj = works.find(w => w.id === workId);
       if (targetWorkObj && isSupabaseConfigured()) {
         const workSnaps: Record<string, Record<string, number>> = {};
@@ -525,6 +608,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           },
           {
             activeCompetency: periodKey,
+            updatedAt: nowIso,
             snapshots: workSnaps,
             history: stageProgressHistory.filter(h => h.work_id === workId).slice(0, 40),
           }
@@ -624,39 +708,64 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           let mergedCompetency: Record<string, string> = { ...measurementCompetencyByWork };
           let snapshotsChanged = false;
           let competencyChanged = false;
+          let needsCloudHealForAtrium = false;
+          let newestCloudUpdatedAt = '';
 
-          // Verifica se o navegador local já possui edições locais mais recentes
-          let hasLocalCustomizations = false;
+          let localUpdatedAt = '';
           try {
-            hasLocalCustomizations = Boolean(
-              localStorage.getItem('gestao_obras_stage_snapshots_by_competency') ||
-              localStorage.getItem('gestao_obras_custom_stage_progress')
-            );
+            localUpdatedAt = localStorage.getItem('gestao_obras_stage_snapshots_updated_at') || '';
           } catch {}
 
+          const w1InitialStages = INITIAL_STAGES.filter(s => s.work_id === 'work-1');
+
           Object.entries(result.cloudSnapshotsByWork).forEach(([wId, cloudData]) => {
-            if (cloudData.snapshots && typeof cloudData.snapshots === 'object') {
-              Object.entries(cloudData.snapshots).forEach(([snapKey, snapMap]) => {
-                if (!hasLocalCustomizations || !mergedSnapshots[snapKey]) {
+            const cloudUpdatedAt = cloudData.updatedAt || '';
+            const cloudSnapsCopy: Record<string, Record<string, number>> = cloudData.snapshots
+              ? { ...cloudData.snapshots }
+              : {};
+
+            // Autocorreção definitiva: se o snapshot de Out/2026 do Atrium na nuvem ainda for a cópia antiga de 46,22% sem updatedAt,
+            // restaura os 16 apontamentos oficiais de 24/11/2026 (50,32%) e agenda gravação na nuvem.
+            if (
+              wId === 'work-1' &&
+              !cloudUpdatedAt &&
+              isStaleAtriumOct2026Snapshot(cloudSnapsCopy['work-1::2026-10'], cloudSnapsCopy['work-1::2026-09'])
+            ) {
+              cloudSnapsCopy['work-1::2026-10'] = buildAtriumOct2026Snapshot(w1InitialStages);
+              needsCloudHealForAtrium = true;
+            }
+
+            // Nuvem prevalece sobre cache local antigo sempre que o local não tiver timestamp mais recente
+            const effectiveCloudTs = needsCloudHealForAtrium ? ATRIUM_OCT_2026_UPDATED_AT : cloudUpdatedAt;
+            const cloudWins = !localUpdatedAt || (effectiveCloudTs !== '' && effectiveCloudTs >= localUpdatedAt);
+
+            if (Object.keys(cloudSnapsCopy).length > 0) {
+              Object.entries(cloudSnapsCopy).forEach(([snapKey, snapMap]) => {
+                if (snapKey.endsWith('_migrated')) return;
+                if (cloudWins || !mergedSnapshots[snapKey]) {
                   mergedSnapshots[snapKey] = snapMap;
                   snapshotsChanged = true;
                 }
               });
+              if (cloudWins && effectiveCloudTs > newestCloudUpdatedAt) {
+                newestCloudUpdatedAt = effectiveCloudTs;
+              }
             }
+
             if (cloudData.activeCompetency && !localStorage.getItem('gestao_obras_measurement_competency')) {
               mergedCompetency[wId] = cloudData.activeCompetency;
               competencyChanged = true;
             }
-            if (
-              Array.isArray(cloudData.history) &&
-              cloudData.history.length > 0 &&
-              !localStorage.getItem('gestao_obras_custom_stage_history')
-            ) {
+
+            // Sempre mescla o histórico de medições da nuvem para que todos os navegadores/domínios exibam o histórico completo
+            if (Array.isArray(cloudData.history) && cloudData.history.length > 0) {
               setStageProgressHistory(prev => {
                 const existingIds = new Set(prev.map(h => h.id));
                 const newHist = cloudData.history!.filter((h: any) => h && h.id && !existingIds.has(h.id));
                 if (newHist.length === 0) return prev;
-                const combined = [...newHist, ...prev];
+                const combined = [...newHist, ...prev].sort((a, b) =>
+                  (b.created_at || '').localeCompare(a.created_at || '')
+                );
                 try {
                   localStorage.setItem('gestao_obras_custom_stage_history', JSON.stringify(combined));
                 } catch {}
@@ -669,9 +778,12 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setStageSnapshotsByCompetency(mergedSnapshots);
             try {
               localStorage.setItem('gestao_obras_stage_snapshots_by_competency', JSON.stringify(mergedSnapshots));
+              if (newestCloudUpdatedAt) {
+                localStorage.setItem('gestao_obras_stage_snapshots_updated_at', newestCloudUpdatedAt);
+              }
             } catch {}
 
-            // Aplica o snapshot da competência ativa nas etapas em memória
+            // Aplica o snapshot da competência ativa nas etapas em memória e atualiza o progresso ponderado das obras
             setStages(prevStages => {
               let nextAll = [...prevStages];
               Object.keys(result.cloudSnapshotsByWork).forEach(wId => {
@@ -684,6 +796,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   nextAll = nextAll.map(s => (s.work_id === wId && uMap.has(s.id) ? uMap.get(s.id)! : s));
                 }
               });
+              try {
+                const flatMap: Record<string, number> = {};
+                nextAll.forEach(s => {
+                  if (s.progress_percent !== undefined) flatMap[s.id] = s.progress_percent;
+                });
+                localStorage.setItem('gestao_obras_custom_stage_progress', JSON.stringify(flatMap));
+              } catch {}
               return nextAll;
             });
           }
@@ -694,24 +813,24 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
               localStorage.setItem('gestao_obras_measurement_competency', JSON.stringify(mergedCompetency));
             } catch {}
           }
-        }
 
-        // Caso o navegador local tenha edições de etapas (ex: localhost) que ainda não subiram para a nuvem, sincroniza automaticamente
-        try {
-          const localCustomRaw = localStorage.getItem('gestao_obras_custom_stage_progress');
-          if (localCustomRaw) {
+          // Persiste na nuvem o snapshot restaurado de Out/2026 do Atrium (50,32%) assim que houver sessão autenticada
+          if (needsCloudHealForAtrium) {
             const w1FromDb = result.works.find(w => w.id === 'work-1' || w.code === 'OBR-001');
-            const w1CloudHasSnaps = Boolean(result.cloudSnapshotsByWork?.['work-1']?.snapshots);
-            if (w1FromDb && !w1CloudHasSnaps) {
+            if (w1FromDb) {
               const workSnaps: Record<string, Record<string, number>> = {};
-              Object.keys(stageSnapshotsByCompetency).forEach(k => {
+              Object.keys(mergedSnapshots).forEach(k => {
                 if (k.startsWith('work-1::') && !k.endsWith('_migrated')) {
-                  workSnaps[k] = stageSnapshotsByCompetency[k];
+                  workSnaps[k] = mergedSnapshots[k];
                 }
               });
-              const activeComp = measurementCompetencyByWork['work-1'] || '2026-10';
-              const w1Stages = getStagesForCompetency('work-1', activeComp);
-              const liveWeighted = calculateWeightedProgress(w1Stages);
+              const activeComp = mergedCompetency['work-1'] || '2026-10';
+              const activeSnap = workSnaps[`work-1::${activeComp}`] || workSnaps['work-1::2026-10'];
+              const healedStages = activeSnap
+                ? buildStagesWithSnapshotMap(w1InitialStages, activeSnap)
+                : w1InitialStages;
+              const liveWeighted = calculateWeightedProgress(healedStages);
+              const cloudHist = result.cloudSnapshotsByWork['work-1']?.history || [];
               saveWorkToSupabase(
                 {
                   ...w1FromDb,
@@ -720,11 +839,42 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 },
                 {
                   activeCompetency: activeComp,
+                  updatedAt: ATRIUM_OCT_2026_UPDATED_AT,
                   snapshots: workSnaps,
-                  history: stageProgressHistory.filter(h => h.work_id === 'work-1').slice(0, 40),
+                  history: (cloudHist.length > 0 ? cloudHist : stageProgressHistory.filter(h => h.work_id === 'work-1')).slice(0, 40),
                 }
               ).catch(console.warn);
             }
+          }
+        }
+
+        // Caso a nuvem ainda não tenha nenhum snapshot para o Atrium, sobe os snapshots oficiais (incluindo Out/2026 = 50,32%)
+        try {
+          const w1FromDb = result.works.find(w => w.id === 'work-1' || w.code === 'OBR-001');
+          const w1CloudHasSnaps = Boolean(result.cloudSnapshotsByWork?.['work-1']?.snapshots);
+          if (w1FromDb && !w1CloudHasSnaps) {
+            const workSnaps: Record<string, Record<string, number>> = {};
+            Object.keys(stageSnapshotsByCompetency).forEach(k => {
+              if (k.startsWith('work-1::') && !k.endsWith('_migrated')) {
+                workSnaps[k] = stageSnapshotsByCompetency[k];
+              }
+            });
+            const activeComp = measurementCompetencyByWork['work-1'] || '2026-10';
+            const w1Stages = getStagesForCompetency('work-1', activeComp);
+            const liveWeighted = calculateWeightedProgress(w1Stages);
+            saveWorkToSupabase(
+              {
+                ...w1FromDb,
+                progress_percent: liveWeighted,
+                pco_physical_progress: liveWeighted,
+              },
+              {
+                activeCompetency: activeComp,
+                updatedAt: localStorage.getItem('gestao_obras_stage_snapshots_updated_at') || ATRIUM_OCT_2026_UPDATED_AT,
+                snapshots: workSnaps,
+                history: stageProgressHistory.filter(h => h.work_id === 'work-1').slice(0, 40),
+              }
+            ).catch(console.warn);
           }
         } catch {}
         setSupabaseSyncStatus('synced');
@@ -744,7 +894,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (isSupabaseConfigured()) {
       syncWithSupabase();
     }
-  }, []);
+  }, [user?.id]);
 
 
   // Limpeza preventiva de versões antigas de cache para recuperar a cota de 5MB do navegador
@@ -758,6 +908,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'gestao_obras_custom_work_metadata',
         'gestao_obras_measurement_competency',
         'gestao_obras_stage_snapshots_by_competency',
+        'gestao_obras_stage_snapshots_updated_at',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -1110,6 +1261,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // Salva progresso físico manual em chave protegida permanente e no Snapshot da Competência Ativa
     const activeCompetency = getWorkMeasurementCompetency(target.work_id);
+    const nowIso = new Date().toISOString();
     const workStageMap: Record<string, number> = {};
     nextStages
       .filter(s => s.work_id === target.work_id)
@@ -1122,11 +1274,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const updatedSnapshotsForAll = {
       ...stageSnapshotsByCompetency,
       [`${target.work_id}::${activeCompetency}`]: workStageMap,
-      'work-1::2026-10_migrated': { migrated: 1 },
     };
     setStageSnapshotsByCompetency(updatedSnapshotsForAll);
     try {
       localStorage.setItem('gestao_obras_stage_snapshots_by_competency', JSON.stringify(updatedSnapshotsForAll));
+      localStorage.setItem('gestao_obras_stage_snapshots_updated_at', nowIso);
     } catch {}
 
     try {
@@ -1162,6 +1314,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
         {
           activeCompetency,
+          updatedAt: nowIso,
           snapshots: workSnapsOnly,
           history: updatedWorkHistory,
         }

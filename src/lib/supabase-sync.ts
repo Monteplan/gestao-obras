@@ -74,6 +74,7 @@ export interface SupabaseSyncData {
   erpToBudgetTotalizerMappings: ErpToBudgetTotalizerMapping[];
   cloudSnapshotsByWork: Record<string, {
     activeCompetency?: string;
+    updatedAt?: string;
     snapshots?: Record<string, Record<string, number>>;
     history?: any[];
   }>;
@@ -91,6 +92,7 @@ const SNAPSHOT_META_END = '-->';
 export function extractWorkCloudSnapshots(rawNotes?: string | null): {
   cleanNotes: string;
   activeCompetency?: string;
+  updatedAt?: string;
   snapshots?: Record<string, Record<string, number>>;
   history?: any[];
 } {
@@ -106,6 +108,7 @@ export function extractWorkCloudSnapshots(rawNotes?: string | null): {
     return {
       cleanNotes,
       activeCompetency: parsed?.activeCompetency,
+      updatedAt: parsed?.updatedAt,
       snapshots: parsed?.snapshots,
       history: parsed?.history,
     };
@@ -118,6 +121,7 @@ export function embedWorkCloudSnapshots(
   cleanNotes: string | undefined | null,
   payload?: {
     activeCompetency?: string;
+    updatedAt?: string;
     snapshots?: Record<string, Record<string, number>>;
     history?: any[];
   }
@@ -127,7 +131,11 @@ export function embedWorkCloudSnapshots(
     return base || null;
   }
   try {
-    return `${base}${SNAPSHOT_META_DELIMITER}${JSON.stringify(payload)}${SNAPSHOT_META_END}`;
+    const stampedPayload = {
+      ...payload,
+      updatedAt: payload.updatedAt || new Date().toISOString(),
+    };
+    return `${base}${SNAPSHOT_META_DELIMITER}${JSON.stringify(stampedPayload)}${SNAPSHOT_META_END}`;
   } catch {
     return base || null;
   }
@@ -252,6 +260,7 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSyncData | null> {
       if (extracted.snapshots || extracted.activeCompetency || extracted.history) {
         cloudSnapshotsByWork[frontId] = {
           activeCompetency: extracted.activeCompetency,
+          updatedAt: extracted.updatedAt,
           snapshots: extracted.snapshots,
           history: extracted.history,
         };
@@ -418,6 +427,7 @@ export async function saveWorkToSupabase(
   work: Work,
   cloudSnapshotPayload?: {
     activeCompetency?: string;
+    updatedAt?: string;
     snapshots?: Record<string, Record<string, number>>;
     history?: any[];
   }
@@ -437,6 +447,7 @@ export async function saveWorkToSupabase(
         const localSnapsRaw = localStorage.getItem('gestao_obras_stage_snapshots_by_competency');
         const localCompRaw = localStorage.getItem('gestao_obras_measurement_competency');
         const localHistRaw = localStorage.getItem('gestao_obras_custom_stage_history');
+        const localUpdatedAt = localStorage.getItem('gestao_obras_stage_snapshots_updated_at') || undefined;
         if (localSnapsRaw) {
           const allSnaps = JSON.parse(localSnapsRaw);
           const workSnaps: Record<string, Record<string, number>> = {};
@@ -451,6 +462,7 @@ export async function saveWorkToSupabase(
           if (Object.keys(workSnaps).length > 0) {
             finalNotes = embedWorkCloudSnapshots(work.notes, {
               activeCompetency: compMap[work.id] || '2026-10',
+              updatedAt: localUpdatedAt,
               snapshots: workSnaps,
               history: workHist,
             });
