@@ -36,9 +36,15 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
   targetWork,
   onImportComplete,
 }) => {
-  const { works, importPcoWorkbook: applyPcoImport } = useData();
+  const {
+    works,
+    importPcoWorkbook: applyPcoImport,
+    budgetToErpMappings,
+    customBudgetDeParaDescMap,
+  } = useData();
 
   const [step, setStep] = useState<WizardStep>(1);
+  const [showUnlinkedList, setShowUnlinkedList] = useState(true);
   const [selectedWorkId, setSelectedWorkId] = useState<string>(targetWork?.id || works[0]?.id || 'work-1');
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
@@ -103,6 +109,8 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
       const parsed = await parsePcoWorkbook(arrayBuffer, selectedWorkId, {
         fileName: file.name,
         uploadedBy: 'Engenharia / Planejamento',
+        existingBudgetToErpMappings: budgetToErpMappings,
+        customDeParaDescMap: customBudgetDeParaDescMap,
       });
 
       const validation = validatePcoParsedData(parsed);
@@ -257,7 +265,7 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
-                  2. Planilha PCO (Formato .XLSX com as 6 Abas Padrão)
+                  2. Planilha de Planejamento / Orçamento (.XLSX)
                 </label>
                 <div
                   onClick={() => fileInputRef.current?.click()}
@@ -272,10 +280,10 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
                   />
                   <Upload className="w-10 h-10 text-slate-400 group-hover:text-blue-500 dark:group-hover:text-blue-400 mx-auto mb-3 transition-colors" />
                   <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                    {file ? file.name : 'Clique para selecionar ou arraste o arquivo PCO'}
+                    {file ? file.name : 'Clique para selecionar ou arraste a planilha (.xlsx)'}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Suporta arquivos padrão PCO da Engenharia (contendo PLANEJAMENTO MACRO, % DIRETOS, BASE ORÇAMENTO, REAL, de-para)
+                    Detecção automática: <strong>Sala Técnica (5 abas: Resumo, Base Orçamento, Planejamento %, TC e Desembolso)</strong> ou <strong>PCO Clássico (6 abas)</strong>
                   </p>
                   {file && (
                     <div className="mt-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300">
@@ -319,16 +327,28 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
           {/* STEP 3: Preview */}
           {step === 3 && parsedData && (
             <div className="space-y-4">
+              {parsedData.format === 'sala_tecnica_5_sheets' && (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-200 font-semibold">
+                    <Sparkles className="w-4 h-4 text-emerald-600" />
+                    <span>Modelo Sala Técnica (5 Abas) detectado automaticamente</span>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white font-bold text-[10px]">
+                    Ref.: {parsedData.sala_tecnica_summary?.referenceMonthLabel || parsedData.work_metadata.measurement_competence}
+                  </span>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50">
                   <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block">
                     Físico Acumulado
                   </span>
                   <span className="text-xl font-bold text-blue-600 dark:text-blue-400">
-                    {(parsedData.macro.accumulatedExecutedProgress <= 1.0 ? parsedData.macro.accumulatedExecutedProgress * 100 : parsedData.macro.accumulatedExecutedProgress).toFixed(2)}%
+                    {(parsedData.macro!.accumulatedExecutedProgress <= 1.0 ? parsedData.macro!.accumulatedExecutedProgress * 100 : parsedData.macro!.accumulatedExecutedProgress).toFixed(2)}%
                   </span>
                   <span className="text-[10px] text-slate-400 block mt-0.5">
-                    {parsedData.macro.monthlyPlannedPeriods.length} períodos na curva
+                    {parsedData.macro!.monthlyPlannedPeriods.length} períodos na Curva S
                   </span>
                 </div>
 
@@ -337,37 +357,118 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
                     Orçamento Total
                   </span>
                   <span className="text-xl font-bold text-slate-900 dark:text-white">
-                    {formatBRL(parsedData.macro.totalPlannedBudget)}
+                    {formatBRL(parsedData.macro!.totalPlannedBudget)}
                   </span>
                   <span className="text-[10px] text-slate-400 block mt-0.5">
-                    {parsedData.budget.items.length} itens orçamentários
+                    {parsedData.format === 'sala_tecnica_5_sheets'
+                      ? `${(parsedData.eap_stages || []).filter((s) => !s.parent_id).length} grupos • ${parsedData.budget!.items.length} serviços`
+                      : `${parsedData.budget!.items.length} itens orçamentários`}
                   </span>
                 </div>
 
                 <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50">
                   <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block">
-                    Realizado ERP
+                    {parsedData.format === 'sala_tecnica_5_sheets' ? 'Vínculo De-Para ERP' : 'Realizado ERP'}
                   </span>
-                  <span className="text-xl font-bold text-emerald-600 dark:text-emerald-400">
-                    {formatBRL(parsedData.real.totalSpent)}
-                  </span>
-                  <span className="text-[10px] text-slate-400 block mt-0.5">
-                    {parsedData.real.recordCount.toLocaleString('pt-BR')} lançamentos
-                  </span>
+                  {parsedData.format === 'sala_tecnica_5_sheets' && parsedData.de_para_coverage ? (
+                    <>
+                      <span
+                        className={`text-xl font-bold ${
+                          parsedData.de_para_coverage.unlinked_count > 0
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`}
+                      >
+                        {parsedData.de_para_coverage.linked_count} / {parsedData.de_para_coverage.total_items}
+                      </span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 block mt-0.5">
+                        {parsedData.de_para_coverage.unlinked_count > 0
+                          ? `${parsedData.de_para_coverage.unlinked_count} sem Conta ERP vinculada`
+                          : '100% vinculadas pelo De-Para'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-xl font-bold text-emerald-600 dark:text-emerald-400">
+                        {formatBRL(parsedData.real!.totalSpent)}
+                      </span>
+                      <span className="text-[10px] text-slate-400 block mt-0.5">
+                        {parsedData.real!.recordCount.toLocaleString('pt-BR')} lançamentos
+                      </span>
+                    </>
+                  )}
                 </div>
 
                 <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50">
                   <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block">
-                    Mapeamento De-Para
+                    {parsedData.format === 'sala_tecnica_5_sheets' ? 'Desembolso INCC' : 'Mapeamento De-Para'}
                   </span>
                   <span className="text-xl font-bold text-purple-600 dark:text-purple-400">
-                    {parsedData.dePara.ruleCount} Regras
+                    {parsedData.format === 'sala_tecnica_5_sheets'
+                      ? formatBRL(parsedData.sala_tecnica_summary?.totalPlannedDisbursementIncc || 0)
+                      : `${parsedData.dePara!.ruleCount} Regras`}
                   </span>
                   <span className="text-[10px] text-slate-400 block mt-0.5">
-                    {parsedData.dePara.uniqueAdjustedCount} contas sintetizadas
+                    {parsedData.format === 'sala_tecnica_5_sheets'
+                      ? `INCC +${(parsedData.sala_tecnica_summary?.inccAccumulatedPercent || 0).toFixed(2)}% • ${(parsedData.disbursement_schedule || []).length} meses`
+                      : `${parsedData.dePara!.uniqueAdjustedCount} contas sintetizadas`}
                   </span>
                 </div>
               </div>
+
+              {/* Aviso sobre Realizado ERP e Lista de Etapas sem Conta ERP (Modelo Sala Técnica) */}
+              {parsedData.format === 'sala_tecnica_5_sheets' && (
+                <div className="space-y-3">
+                  <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900 text-xs text-sky-800 dark:text-sky-200 flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-sky-600 shrink-0" />
+                    <span>
+                      O <strong>Realizado Financeiro</strong> da planilha foi desconsiderado — os custos realizados da obra continuam sendo alimentados exclusivamente pelo <strong>Relatório Financeiro do ERP</strong>.
+                    </span>
+                  </div>
+
+                  {parsedData.de_para_coverage && parsedData.de_para_coverage.unlinked_count > 0 && (
+                    <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 overflow-hidden text-xs">
+                      <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 dark:border-amber-800/60">
+                        <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 font-bold">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                          <span>
+                            {parsedData.de_para_coverage.unlinked_count} etapa(s) sem Conta ERP vinculada ({formatBRL(parsedData.de_para_coverage.unlinked_budget_total)})
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowUnlinkedList((v) => !v)}
+                          className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 underline hover:text-amber-950"
+                        >
+                          {showUnlinkedList ? 'Ocultar lista' : 'Ver etapas sem vínculo'}
+                        </button>
+                      </div>
+                      {showUnlinkedList && (
+                        <div className="max-h-48 overflow-y-auto bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800">
+                          {parsedData.de_para_coverage.unlinked_items.map((u, idx) => (
+                            <div
+                              key={`${u.code}-${idx}`}
+                              className="px-4 py-1.5 flex items-center justify-between gap-3 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-mono text-slate-400 mr-2">{u.code}</span>
+                                <span className="font-semibold text-slate-800 dark:text-slate-200">{u.description}</span>
+                                <span className="ml-2 text-[10px] text-slate-400">({u.group})</span>
+                              </div>
+                              <span className="font-mono text-slate-600 dark:text-slate-300 shrink-0">
+                                {formatBRL(u.valor)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="px-4 py-2 bg-amber-100/50 dark:bg-amber-950/50 text-[11px] text-amber-800 dark:text-amber-300">
+                        Esses itens serão importados como <strong>Sem vínculo ERP</strong> (sem usar o grupo mãe) e ficarão em destaque na aba <strong>Orçamento</strong> para você vincular a Conta ERP em 1 clique.
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Breakdown detail */}
               <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden text-xs">
@@ -375,42 +476,60 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
                   <span>Estrutura de Abas Encontradas</span>
                   <span className="text-slate-500 font-normal">Arquivo: {parsedData.fileName}</span>
                 </div>
-                <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                  <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
-                    <span className="font-medium text-slate-700 dark:text-slate-200">1. PLANEJAMENTO MACRO</span>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">✓ Curva S e Marcos Físicos</span>
+                {parsedData.format === 'sala_tecnica_5_sheets' && parsedData.detected_sheets ? (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {parsedData.detected_sheets.map((sh, i) => (
+                      <div key={sh.name} className="px-4 py-2.5 flex items-center justify-between gap-2 bg-white dark:bg-slate-900">
+                        <div>
+                          <span className="font-semibold text-slate-700 dark:text-slate-200">{i + 1}. {sh.name}</span>
+                          <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">
+                            {sh.role}
+                          </span>
+                        </div>
+                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold text-right">
+                          ✓ {sh.detail}
+                        </span>
+                      </div>
+                    ))}
                   </div>
-                  <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
-                    <span className="font-medium text-slate-700 dark:text-slate-200">2. % INDIRETOS</span>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                      ✓ {parsedData.indirects.length} contas ({formatBRL(parsedData.indirects.reduce((a, b) => a + b.totalBudget, 0))})
-                    </span>
+                ) : (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                    <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">1. PLANEJAMENTO MACRO</span>
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">✓ Curva S e Marcos Físicos</span>
+                    </div>
+                    <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">2. % INDIRETOS</span>
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        ✓ {parsedData.indirects.length} contas ({formatBRL(parsedData.indirects.reduce((a, b) => a + (b.totalBudget ?? b.cost_budget ?? 0), 0))})
+                      </span>
+                    </div>
+                    <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">3. % DIRETOS</span>
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        ✓ {parsedData.directs.length} etapas ({formatBRL(parsedData.directs.reduce((a, b) => a + (b.totalBudget ?? b.cost_budget ?? 0), 0))})
+                      </span>
+                    </div>
+                    <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">4. BASE ORÇAMENTO</span>
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        ✓ {parsedData.budget!.items.length} itens analíticos
+                      </span>
+                    </div>
+                    <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">5. REAL</span>
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        ✓ {parsedData.real!.recordCount} registros contábeis/financeiros
+                      </span>
+                    </div>
+                    <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">6. de-para</span>
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        ✓ {parsedData.dePara!.ruleCount} regras ativas
+                      </span>
+                    </div>
                   </div>
-                  <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
-                    <span className="font-medium text-slate-700 dark:text-slate-200">3. % DIRETOS</span>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                      ✓ {parsedData.directs.length} etapas ({formatBRL(parsedData.directs.reduce((a, b) => a + b.totalBudget, 0))})
-                    </span>
-                  </div>
-                  <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
-                    <span className="font-medium text-slate-700 dark:text-slate-200">4. BASE ORÇAMENTO</span>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                      ✓ {parsedData.budget.items.length} itens analíticos
-                    </span>
-                  </div>
-                  <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
-                    <span className="font-medium text-slate-700 dark:text-slate-200">5. REAL</span>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                      ✓ {parsedData.real.recordCount} registros contábeis/financeiros
-                    </span>
-                  </div>
-                  <div className="px-4 py-2 flex items-center justify-between bg-white dark:bg-slate-900">
-                    <span className="font-medium text-slate-700 dark:text-slate-200">6. de-para</span>
-                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                      ✓ {parsedData.dePara.ruleCount} regras ativas
-                    </span>
-                  </div>
-                </div>
+                )}
               </div>
             </div>
           )}
@@ -514,15 +633,33 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Realizado Contábil ERP:</span>
-                  <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                    {formatBRL(parsedData.real.totalSpent)}
+                  <span className="text-slate-500">
+                    {parsedData.format === 'sala_tecnica_5_sheets' ? 'Vínculo De-Para ERP:' : 'Realizado Contábil ERP:'}
                   </span>
+                  {parsedData.format === 'sala_tecnica_5_sheets' && parsedData.de_para_coverage ? (
+                    <span
+                      className={`font-bold ${
+                        parsedData.de_para_coverage.unlinked_count > 0
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {parsedData.de_para_coverage.linked_count} vinculadas • {parsedData.de_para_coverage.unlinked_count} pendentes
+                    </span>
+                  ) : (
+                    <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                      {formatBRL(parsedData.real!.totalSpent)}
+                    </span>
+                  )}
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Lançamentos Processados:</span>
+                  <span className="text-slate-500">
+                    {parsedData.format === 'sala_tecnica_5_sheets' ? 'Estrutura EAP & Curva S:' : 'Lançamentos Processados:'}
+                  </span>
                   <span className="font-bold text-slate-800 dark:text-slate-200">
-                    {parsedData.real.recordCount.toLocaleString('pt-BR')} registros
+                    {parsedData.format === 'sala_tecnica_5_sheets'
+                      ? `${(parsedData.eap_stages || []).filter((s) => !s.parent_id).length} grupos, ${(parsedData.eap_stages || []).filter((s) => Boolean(s.parent_id)).length} subetapas e ${parsedData.macro_periods.length} meses`
+                      : `${parsedData.real!.recordCount.toLocaleString('pt-BR')} registros`}
                   </span>
                 </div>
               </div>

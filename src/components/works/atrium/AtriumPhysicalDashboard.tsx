@@ -59,6 +59,7 @@ export const AtriumPhysicalDashboard: React.FC<AtriumPhysicalDashboardProps> = (
     getWorkMeasurementCompetency,
     setWorkMeasurementCompetency,
     getStagesForCompetency,
+    getWorkMacroPeriods,
   } = useData();
   const [activeTab, setActiveTab] = useState<'geral' | 'diretos' | 'indiretos'>('geral');
   const [searchTerm, setSearchTerm] = useState('');
@@ -120,8 +121,29 @@ export const AtriumPhysicalDashboard: React.FC<AtriumPhysicalDashboardProps> = (
   };
 
   // 3. Curva S Mensal e Acumulada (Padronizada para o Atrium e para todas as demais obras como Unique, Bela Vitta, etc.)
+  const importedWorkPeriods = getWorkMacroPeriods(targetWorkId);
   const sCurvePeriods: MonthlyPlannedPeriod[] = useMemo(() => {
-    if (macroPeriods.length > 0) return macroPeriods;
+    const customPeriods = macroPeriods.length > 0 ? macroPeriods : importedWorkPeriods;
+    if (customPeriods.length > 0) {
+      return customPeriods.map((p) => {
+        if (p.period_key === currentCompetencyKey) {
+          return { ...p, actual_percent_accumulated: execAcc };
+        }
+        if (p.period_key < currentCompetencyKey) {
+          const snapAcc = getWeightedProgressAtPeriod(p.period_key);
+          return {
+            ...p,
+            actual_percent_accumulated:
+              p.actual_percent_accumulated !== undefined && (snapAcc === execAcc || snapAcc === 0)
+                ? p.actual_percent_accumulated
+                : snapAcc > 0
+                ? snapAcc
+                : p.actual_percent_accumulated,
+          };
+        }
+        return { ...p, actual_percent_accumulated: undefined };
+      });
+    }
 
     if (isAtrium) {
       const atriumBasePeriods: MonthlyPlannedPeriod[] = [
@@ -238,7 +260,7 @@ export const AtriumPhysicalDashboard: React.FC<AtriumPhysicalDashboardProps> = (
       return fullCurve.slice(startSlice, startSlice + 18);
     }
     return fullCurve;
-  }, [macroPeriods, isAtrium, work.planned_start, work.planned_end, currentCompetencyKey, execAcc]);
+  }, [macroPeriods, importedWorkPeriods, isAtrium, work.planned_start, work.planned_end, currentCompetencyKey, execAcc, stages]);
 
   // Dados formatados para o LineChart animado da Curva S (Planejado vs Realizado + Projeção Pontilhada até 100%)
   const { lineChartData, projectionInfo } = useMemo(() => {
@@ -430,7 +452,12 @@ export const AtriumPhysicalDashboard: React.FC<AtriumPhysicalDashboardProps> = (
     const upper = (s.name || '').toUpperCase();
     return (
       upper.includes('PRELIMINAR') ||
+      upper.includes('INSTALAÇÕES DE OBRA') ||
+      upper.includes('INSTALACOES DE OBRA') ||
+      upper.includes('TAPUME') ||
       upper.includes('ADMINISTRA') ||
+      upper.includes('DESPESAS GERAIS') ||
+      upper.includes('DESPESAS FINAIS') ||
       upper.includes('PROJETO') ||
       upper.includes('CANTEIRO') ||
       upper.includes('LICEN') ||

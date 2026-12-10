@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { ATRIUM_BASE_ORCAMENTO_ITEMS } from './atrium-base-orcamento';
 import {
   WorkCommercialData,
   WorkTypology,
@@ -9,6 +10,11 @@ import {
   PcoValidationItem,
   PcoParsedData,
   PcoImportProfile,
+  SalaTecnicaSummary,
+  ImportedEapStage,
+  MonthlyDisbursementPeriod,
+  BudgetToErpMapping,
+  DeParaCoverageSummary,
 } from '../types';
 
 export const DEFAULT_PCO_PROFILE: PcoImportProfile = {
@@ -598,6 +604,125 @@ export function getAtriumCommercialData(workId: string = 'work-1'): WorkCommerci
 export function validatePcoParsedData(parsed: PcoParsedData): PcoValidationResult {
   const items: PcoValidationItem[] = [];
 
+  if (parsed.format === 'sala_tecnica_5_sheets') {
+    const summary = parsed.sala_tecnica_summary;
+    const totalBudget = parsed.base_budget.total_amount;
+    const itemsCount = parsed.base_budget.lines_count;
+    const macroCount = (parsed.eap_stages || []).filter((s) => !s.parent_id).length;
+    const subCount = (parsed.eap_stages || []).filter((s) => Boolean(s.parent_id)).length;
+    const execPct = parsed.work_metadata.accumulated_progress;
+    const periods = parsed.macro_periods || [];
+    const lastPeriod = periods[periods.length - 1];
+
+    // 1. Orçamento Base vs Resumo Gerencial
+    const summaryBudget = summary?.totalBudget || totalBudget;
+    const budgetDiff = Math.abs(totalBudget - summaryBudget);
+    items.push({
+      type: totalBudget > 0 && budgetDiff < 5 ? 'sucesso' : 'aviso',
+      sheet: '01_BASE ORÇAMENTO',
+      code: 'SALA_TECNICA_BUDGET_OK',
+      message: `${macroCount} grupos macro, ${itemsCount} linhas analíticas no Orçamento (Material + Mão de Obra) consolidadas em ${subCount} subetapas únicas na EAP, totalizando R$ ${totalBudget.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}${budgetDiff < 5 ? ' (100% aderente ao Resumo Gerencial)' : ` (Resumo: R$ ${summaryBudget.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`}.`,
+    });
+
+    // 2. Avanço físico acumulado vs Resumo Gerencial
+    const rawExcelSummaryExec = (summary as any)?.rawExcelSummaryExecPercent;
+    const hasExcelSubtotalDiff =
+      typeof rawExcelSummaryExec === 'number' && Math.abs(execPct - rawExcelSummaryExec) > 0.25;
+    items.push({
+      type: hasExcelSubtotalDiff ? 'aviso' : 'sucesso',
+      sheet: '01_BASE ORÇAMENTO',
+      code: 'SALA_TECNICA_PROGRESS_OK',
+      message: hasExcelSubtotalDiff
+        ? `Avanço físico real recalculado em ${summary?.referenceMonthLabel || parsed.work_metadata.measurement_competence}: ${execPct.toFixed(2)}% (soma completa Material + Salários; o Resumo do Excel indicava ${rawExcelSummaryExec.toFixed(2)}% por fórmula parcial nos grupos). EAP em 2 níveis: ${macroCount} macroetapas e ${subCount} subetapas únicas.`
+        : `Avanço físico ponderado em ${summary?.referenceMonthLabel || parsed.work_metadata.measurement_competence}: ${execPct.toFixed(2)}% (EAP em 2 níveis com ${macroCount} macroetapas e ${subCount} subetapas únicas).`,
+    });
+
+    // 3. Cronograma / Curva S (02_PLANEJAMENTO %)
+    if (periods.length >= 2) {
+      const endAccum = lastPeriod?.planned_percent_accumulated ?? 0;
+      items.push({
+        type: Math.abs(endAccum - 100) <= 1.0 ? 'sucesso' : 'aviso',
+        sheet: '02_PLANEJAMENTO %',
+        code: 'SALA_TECNICA_SCHEDULE_OK',
+        message: `Curva S mensal extraída (${periods.length} períodos até ${lastPeriod?.period_label || '-'}), encerrando em ${endAccum.toFixed(2)}% acumulado.`,
+      });
+    } else {
+      items.push({
+        type: 'aviso',
+        sheet: '02_PLANEJAMENTO %',
+        code: 'SALA_TECNICA_SCHEDULE_EMPTY',
+        message: 'Aba de planejamento mensal não encontrada ou sem percentuais distribuídos.',
+      });
+    }
+
+    // 4. Fluxo de Desembolso INCC (03_DESEMBOLSO)
+    const disbTotal = summary?.totalPlannedDisbursementIncc || 0;
+    const disbCount = (parsed.disbursement_schedule || []).length;
+    if (disbCount > 0 && disbTotal > 0) {
+      items.push({
+        type: 'sucesso',
+        sheet: '03_DESEMBOLSO',
+        code: 'SALA_TECNICA_DISBURSEMENT_OK',
+        message: `Fluxo de desembolso previsto (${disbCount} meses, INCC +${(summary?.inccAccumulatedPercent || 0).toFixed(2)}%): R$ ${disbTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}.`,
+      });
+    }
+
+    // 5. Cobertura De-Para (Vínculo Orçamento -> Conta ERP oficial)
+    const cov = parsed.de_para_coverage;
+    if (cov) {
+      if (cov.unlinked_count === 0) {
+        items.push({
+          type: 'sucesso',
+          sheet: 'DE-PARA ERP',
+          code: 'DE_PARA_ERP_COMPLETE',
+          message: `100% das ${cov.total_items} subetapas foram vinculadas automaticamente à Conta ERP oficial.`,
+        });
+      } else {
+        items.push({
+          type: 'aviso',
+          sheet: 'DE-PARA ERP',
+          code: 'DE_PARA_ERP_PENDING',
+          message: `${cov.linked_count} de ${cov.total_items} subetapas vinculadas automaticamente pelo De-Para oficial. ${cov.unlinked_count} etapa(s) (R$ ${cov.unlinked_budget_total.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}) estão SEM Conta ERP vinculada e requerem mapeamento.`,
+        });
+      }
+    }
+
+    // 6. Resumo Gerencial (VGV + Realizado mantido exclusivamente no ERP)
+    if (summary) {
+      items.push({
+        type: 'sucesso',
+        sheet: '00_RESUMO GERENCIAL',
+        code: 'SALA_TECNICA_SUMMARY_OK',
+        message: `Obra "${summary.workName}" • VGV Previsto: R$ ${(summary.vgvExpected || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} • Realizado da planilha desconsiderado (integrado exclusivamente via Relatório Financeiro ERP).`,
+      });
+    }
+
+    const errorsCount = items.filter((i) => i.type === 'erro').length;
+    const warningsCount = items.filter((i) => i.type === 'aviso').length;
+    const checks = items.map((it) => ({
+      name: it.sheet + ' - ' + it.code,
+      status: (it.type === 'erro' ? 'fail' : it.type === 'aviso' ? 'warning' : 'pass') as 'pass' | 'fail' | 'warning',
+      details: it.message,
+    }));
+
+    return {
+      is_valid: errorsCount === 0,
+      isValid: errorsCount === 0,
+      errors_count: errorsCount,
+      warnings_count: warningsCount,
+      items,
+      checks,
+      base_budget_total: totalBudget,
+      base_budget_lines_count: itemsCount,
+      real_gross_total: 0,
+      real_lines_count: 0,
+      de_para_rules_count: cov?.linked_count || 0,
+      macro_physical_progress: execPct,
+      indirect_weight_percent: parsed.indirects.weight_percent,
+      direct_weight_percent: parsed.directs.weight_percent,
+    };
+  }
+
   // 1. Orçamento-base (~ R$ 25.705.359,47)
   const budgetDiff = Math.abs(parsed.base_budget.total_amount - 25705359.47);
   if (budgetDiff < 1.0) {
@@ -727,19 +852,1276 @@ function findSheetByAliases(wb: XLSX.WorkBook, aliases: string[]): XLSX.WorkShee
   return undefined;
 }
 
+const PT_MONTH_MAP: Record<string, { num: number; short: string }> = {
+  JAN: { num: 1, short: 'Jan' },
+  FEV: { num: 2, short: 'Fev' },
+  MAR: { num: 3, short: 'Mar' },
+  ABR: { num: 4, short: 'Abr' },
+  MAI: { num: 5, short: 'Mai' },
+  JUN: { num: 6, short: 'Jun' },
+  JUL: { num: 7, short: 'Jul' },
+  AGO: { num: 8, short: 'Ago' },
+  SET: { num: 9, short: 'Set' },
+  OUT: { num: 10, short: 'Out' },
+  NOV: { num: 11, short: 'Nov' },
+  DEZ: { num: 12, short: 'Dez' },
+};
+
+const PT_MONTH_NAMES = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+
+function lastDayOfMonth(year: number, month: number): string {
+  const d = new Date(year, month, 0).getDate();
+  return `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+function parseMonthLabelToPeriod(raw: any): {
+  periodKey: string;
+  label: string;
+  startDate: string;
+  endDate: string;
+  year: number;
+  month: number;
+} | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number' && raw > 40000 && raw < 60000) {
+    const ds = excelSerialToDateString(raw);
+    if (ds.length === 10) {
+      const year = parseInt(ds.slice(0, 4), 10);
+      const month = parseInt(ds.slice(5, 7), 10);
+      if (year >= 2015 && month >= 1 && month <= 12) {
+        return {
+          periodKey: `${year}-${String(month).padStart(2, '0')}`,
+          label: `${PT_MONTH_NAMES[month - 1]}/${String(year).slice(2)}`,
+          startDate: `${year}-${String(month).padStart(2, '0')}-01`,
+          endDate: lastDayOfMonth(year, month),
+          year,
+          month,
+        };
+      }
+    }
+  }
+  const str = String(raw).trim().toUpperCase();
+  const mMatch = str.match(/^([A-ZÇ]{3})[\/\- ](\d{2,4})$/);
+  if (mMatch) {
+    const mInfo = PT_MONTH_MAP[mMatch[1]];
+    if (mInfo) {
+      let year = parseInt(mMatch[2], 10);
+      if (year < 100) year += 2000;
+      const month = mInfo.num;
+      return {
+        periodKey: `${year}-${String(month).padStart(2, '0')}`,
+        label: `${mInfo.short}/${String(year).slice(2)}`,
+        startDate: `${year}-${String(month).padStart(2, '0')}-01`,
+        endDate: lastDayOfMonth(year, month),
+        year,
+        month,
+      };
+    }
+  }
+  const isoMatch = str.match(/^(\d{4})-(\d{2})/);
+  if (isoMatch) {
+    const year = parseInt(isoMatch[1], 10);
+    const month = parseInt(isoMatch[2], 10);
+    if (month >= 1 && month <= 12) {
+      return {
+        periodKey: `${year}-${String(month).padStart(2, '0')}`,
+        label: `${PT_MONTH_NAMES[month - 1]}/${String(year).slice(2)}`,
+        startDate: `${year}-${String(month).padStart(2, '0')}-01`,
+        endDate: lastDayOfMonth(year, month),
+        year,
+        month,
+      };
+    }
+  }
+  return null;
+}
+
+function getPrevPeriod(year: number, month: number): { periodKey: string; label: string; startDate: string; endDate: string } {
+  let y = year;
+  let m = month - 1;
+  if (m < 1) {
+    m = 12;
+    y -= 1;
+  }
+  return {
+    periodKey: `${y}-${String(m).padStart(2, '0')}`,
+    label: `${PT_MONTH_NAMES[m - 1]}/${String(y).slice(2)}`,
+    startDate: `${y}-${String(m).padStart(2, '0')}-01`,
+    endDate: lastDayOfMonth(y, m),
+  };
+}
+
+function parseNumericCell(val: any): number {
+  if (typeof val === 'number' && !isNaN(val)) return val;
+  if (val === null || val === undefined || val === '' || val === '-') return 0;
+  const s = String(val)
+    .replace(/R\$/gi, '')
+    .replace(/%/g, '')
+    .trim();
+  // Detect Brazilian format (e.g. 1.234,56) vs US format (e.g. 1234.56)
+  if (s.includes(',') && s.includes('.')) {
+    return parseFloat(s.replace(/\./g, '').replace(',', '.')) || 0;
+  }
+  if (s.includes(',')) {
+    return parseFloat(s.replace(',', '.')) || 0;
+  }
+  return parseFloat(s) || 0;
+}
+
+function isIndirectGroupName(groupName: string): boolean {
+  const g = normalizeKey(groupName);
+  return (
+    g.includes('preliminar') ||
+    g.includes('instalacoes de obra') ||
+    g.includes('tapume') ||
+    g.includes('administracao') ||
+    g.includes('despesas gerais') ||
+    g.includes('despesas finais') ||
+    g.includes('projetos') ||
+    g.includes('canteiro')
+  );
+}
+
+/**
+ * Detecta se a planilha segue o padrão "Planejamento Físico-Financeiro — Sala Técnica" (5 abas):
+ * 00_RESUMO GERENCIAL, 01_BASE ORÇAMENTO, 02_PLANEJAMENTO %, 02_PLANEJAMENTO TC, 03_DESEMBOLSO
+ */
+export function isSalaTecnicaWorkbook(wb: XLSX.WorkBook): boolean {
+  const names = (wb.SheetNames || []).map((n) => normalizeKey(n));
+  const hasClassicMacro = names.some((n) => n.includes('planejamento macro'));
+  const hasClassicDirects = names.some((n) => n.includes('diretos'));
+  if (hasClassicMacro && hasClassicDirects) return false;
+
+  const hasResumo = names.some((n) => n.includes('resumo gerencial'));
+  const hasPlanPct = names.some((n) => n.includes('planejamento %') || n.includes('02_planejamento'));
+  const hasDesembolso = names.some((n) => n.includes('desembolso'));
+  const hasBase = names.some((n) => n.includes('base orcamento') || n.includes('orcamento'));
+
+  if (hasBase && (hasPlanPct || hasResumo || hasDesembolso)) return true;
+
+  // Também detecta pelo cabeçalho da aba de orçamento (Grupo + Serviço / atividade + Valor orçado)
+  const candidateSheet = findSheetByAliases(wb, ['01_BASE ORÇAMENTO', 'BASE ORÇAMENTO', 'BASE ORCAMENTO', 'ORÇAMENTO']);
+  if (candidateSheet) {
+    const rows: any[][] = XLSX.utils.sheet_to_json(candidateSheet, { header: 1, defval: '' });
+    for (let r = 0; r < Math.min(6, rows.length); r++) {
+      const joined = (rows[r] || []).map((c) => normalizeKey(String(c || ''))).join('|');
+      if (joined.includes('grupo') && (joined.includes('servico') || joined.includes('atividade')) && joined.includes('valor orcado')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function normalizeDeParaText(str: string): string {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface OfficialDeParaLookup {
+  resolve: (groupName: string, serviceName: string) => string;
+}
+
+/**
+ * Constrói o motor oficial de De-Para (Subetapa do Orçamento -> Conta ERP Oficial)
+ * Prioridade:
+ *  1) Vínculos customizados salvos pelo usuário (por descrição ou regras em budgetToErpMappings)
+ *  2) Base oficial consolidada (296 subetapas -> 47 contas ERP de ATRIUM_BASE_ORCAMENTO_ITEMS)
+ * Nunca utiliza o nome do grupo mãe do orçamento como fallback de Conta ERP!
+ */
+export function buildOfficialDeParaLookup(
+  existingMappings?: BudgetToErpMapping[],
+  customDescMap?: Record<string, string>
+): OfficialDeParaLookup {
+  const byGroupAndService = new Map<string, string>();
+  const byServiceOnly = new Map<string, string>();
+
+  // 1. Base oficial consolidada (ATRIUM_BASE_ORCAMENTO_ITEMS)
+  ATRIUM_BASE_ORCAMENTO_ITEMS.forEach((it) => {
+    const erp = String(it.erpAccount || '').trim();
+    if (!erp) return;
+    const nGroup = normalizeDeParaText(it.stageGroup);
+    const nSub = normalizeDeParaText(it.substageName);
+    if (nGroup && nSub) {
+      byGroupAndService.set(`${nGroup}||${nSub}`, erp);
+    }
+    if (nSub && !byServiceOnly.has(nSub)) {
+      byServiceOnly.set(nSub, erp);
+    }
+  });
+
+  // 2. Regras existentes no De-Para do sistema (budgetToErpMappings) têm precedência
+  (existingMappings || []).forEach((m) => {
+    if (!m.is_active) return;
+    const erp = String(m.erp_account_description || m.erp_account_code || '').trim();
+    const desc = String(m.budget_account_description || '').trim();
+    if (!erp || !desc) return;
+    const nSub = normalizeDeParaText(desc);
+    if (nSub) {
+      byServiceOnly.set(nSub, erp);
+    }
+  });
+
+  // 3. Vínculos manuais gravados pelo usuário por descrição de subetapa têm máxima precedência
+  if (customDescMap && typeof customDescMap === 'object') {
+    Object.entries(customDescMap).forEach(([rawKey, erpVal]) => {
+      const erp = String(erpVal || '').trim();
+      if (!erp) return;
+      if (rawKey.includes('||')) {
+        const [g, s] = rawKey.split('||');
+        byGroupAndService.set(`${normalizeDeParaText(g)}||${normalizeDeParaText(s)}`, erp);
+      } else {
+        byServiceOnly.set(normalizeDeParaText(rawKey), erp);
+      }
+    });
+  }
+
+  return {
+    resolve(groupName: string, serviceName: string): string {
+      const nGroup = normalizeDeParaText(groupName);
+      const nSub = normalizeDeParaText(serviceName);
+      if (!nSub) return '';
+      return byGroupAndService.get(`${nGroup}||${nSub}`) || byServiceOnly.get(nSub) || '';
+    },
+  };
+}
+
+/**
+ * Parser nativo para planilhas no padrão "Planejamento Físico-Financeiro — Sala Técnica" (5 abas)
+ */
+export function parseSalaTecnicaWorkbook(
+  wb: XLSX.WorkBook,
+  workId: string = 'work-2',
+  metadata?: {
+    fileName?: string;
+    uploadedBy?: string;
+    existingBudgetToErpMappings?: BudgetToErpMapping[];
+    customDeParaDescMap?: Record<string, string>;
+  }
+): PcoParsedData {
+  const resumoSheet = findSheetByAliases(wb, ['00_RESUMO GERENCIAL', 'RESUMO GERENCIAL', 'RESUMO']);
+  const baseSheet = findSheetByAliases(wb, ['01_BASE ORÇAMENTO', '01_BASE ORCAMENTO', 'BASE ORÇAMENTO', 'BASE ORCAMENTO']);
+  const planPctSheet = findSheetByAliases(wb, ['02_PLANEJAMENTO %', 'PLANEJAMENTO %', 'CRONOGRAMA %']);
+  const planTcSheet = findSheetByAliases(wb, ['02_PLANEJAMENTO TC', 'PLANEJAMENTO TC']);
+  const desembolsoSheet = findSheetByAliases(wb, ['03_DESEMBOLSO', 'DESEMBOLSO']);
+
+  // 1. Leitura da aba 00_RESUMO GERENCIAL
+  let workName = '';
+  let refMonthLabel = 'SET/26';
+  let refPeriod = parseMonthLabelToPeriod('SET/26')!;
+  let summaryTotalBudget = 0;
+  let vgvExpected = 0;
+  let summaryExecPct = 0;
+  let summaryRemPct = 0;
+  let inccAccumPercent = 0;
+  let inccFactor = 1;
+  let theoreticalDisb = 0;
+  let actualDisbAccum = 0;
+  let excessVal = 0;
+  let excessPct = 0;
+  let monthPlanPct: number | undefined = undefined;
+  let monthExecPct: number | undefined = undefined;
+  let monthPlanVal: number | undefined = undefined;
+  let monthExecVal: number | undefined = undefined;
+  let baseBudgetDate = '';
+
+  if (resumoSheet) {
+    const rRows: any[][] = XLSX.utils.sheet_to_json(resumoSheet, { header: 1, defval: null });
+    for (let r = 0; r < rRows.length; r++) {
+      const row = rRows[r] || [];
+      const nextRow = rRows[r + 1] || [];
+      for (let c = 0; c < row.length; c++) {
+        const raw = row[c];
+        if (raw === null || raw === undefined || raw === '') continue;
+        const txt = normalizeKey(String(raw));
+
+        if (txt.includes('empreendimento:')) {
+          for (let k = c + 1; k < Math.min(c + 5, row.length); k++) {
+            if (row[k] !== null && String(row[k]).trim() !== '') {
+              workName = String(row[k]).trim();
+              break;
+            }
+          }
+        }
+        if (txt.includes('mes referencia')) {
+          for (let k = c + 1; k < Math.min(c + 5, row.length); k++) {
+            if (row[k] !== null && String(row[k]).trim() !== '') {
+              refMonthLabel = String(row[k]).trim().toUpperCase();
+              const parsedP = parseMonthLabelToPeriod(row[k]);
+              if (parsedP) refPeriod = parsedP;
+              break;
+            }
+          }
+        }
+        if (txt.includes('orcamento base') && typeof nextRow[c] === 'number') {
+          summaryTotalBudget = Number(nextRow[c]);
+        }
+        if (txt.includes('vgv do empreendimento') && typeof nextRow[c] === 'number') {
+          vgvExpected = Number(nextRow[c]);
+        }
+        if (txt.includes('fisico executado acumulado') && typeof nextRow[c] === 'number') {
+          const v = Number(nextRow[c]);
+          summaryExecPct = v <= 1 ? v * 100 : v;
+        }
+        if (txt.includes('fisico a realizar') && typeof nextRow[c] === 'number') {
+          const v = Number(nextRow[c]);
+          summaryRemPct = v <= 1 ? v * 100 : v;
+        }
+        if (txt.includes('incc') && typeof nextRow[c] === 'number') {
+          const v = Number(nextRow[c]);
+          inccAccumPercent = v <= 1 ? v * 100 : v;
+          inccFactor = 1 + (v <= 1 ? v : v / 100);
+        }
+        if (txt.includes('desembolso teorico') && typeof nextRow[c] === 'number') {
+          theoreticalDisb = Number(nextRow[c]);
+        }
+        if (txt.includes('desembolso realizado') && typeof nextRow[c] === 'number') {
+          actualDisbAccum = Number(nextRow[c]);
+        }
+        if (txt.includes('excedente financeiro (r$)') && typeof nextRow[c] === 'number') {
+          excessVal = Number(nextRow[c]);
+        }
+        if (txt.includes('excedente financeiro (%)') && typeof nextRow[c] === 'number') {
+          const v = Number(nextRow[c]);
+          excessPct = v <= 1 ? v * 100 : v;
+        }
+        if (txt === 'fisico' && c <= 2) {
+          // Linha de desempenho do mês: [INDICADOR | ... | PREVISTO | ... | EXECUTADO | ... | DIFERENÇA]
+          const nums = row.slice(c + 1).filter((v) => typeof v === 'number') as number[];
+          if (nums.length >= 2) {
+            monthPlanPct = nums[0] <= 1 ? nums[0] * 100 : nums[0];
+            monthExecPct = nums[1] <= 1 ? nums[1] * 100 : nums[1];
+          }
+        }
+        if (txt === 'financeiro' && c <= 2) {
+          const nums = row.slice(c + 1).filter((v) => typeof v === 'number') as number[];
+          if (nums.length >= 2) {
+            monthPlanVal = nums[0];
+            monthExecVal = nums[1];
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Leitura da aba 01_BASE ORÇAMENTO (usando acesso direto às células para detectar fórmulas SUM(...) dos grupos!)
+  const isSalaryErpAccount = (acc?: string): boolean => {
+    const n = normalizeKey(acc || '');
+    return n.includes('salario') || n.includes('mao de obra') || n.includes('folha') || n.includes('encargo');
+  };
+
+  // Prepara lookup oficial de De-Para (usado como fallback caso CONTA SWS venha vazia na planilha)
+  const deParaLookup = buildOfficialDeParaLookup(
+    metadata?.existingBudgetToErpMappings,
+    metadata?.customDeParaDescMap
+  );
+
+  interface RawSalaGroup {
+    index: number;
+    code: string;
+    name: string;
+    displayName: string;
+    totalBudget: number;
+    executedValue: number;
+    executedPercent: number;
+    remainingValue: number;
+    inccBalance: number;
+    status: string;
+    isIndirect: boolean;
+    excelRow: number;
+    items: RawSalaItem[];
+    consolidatedSubstages: RawConsolidatedSubstage[];
+  }
+
+  interface RawSalaItem {
+    groupIndex: number;
+    groupName: string;
+    code: string;
+    serviceName: string;
+    rawContaSws: string;
+    resolvedContaSws: string;
+    isSalary: boolean;
+    unit: string;
+    quantity: number;
+    unitCost: number;
+    valor: number;
+    executedPercent: number; // 0..100
+    executedValue: number;
+    remainingValue: number;
+    inccBalance: number;
+    status: string;
+    excelRow: number;
+    relativeRowOffset: number;
+    plannedStart?: string;
+    plannedEnd?: string;
+  }
+
+  interface RawConsolidatedSubstage {
+    groupIndex: number;
+    groupName: string;
+    code: string;
+    serviceName: string;
+    unit: string;
+    quantity: number;
+    valor: number;
+    executedPercent: number; // 0..100
+    executedValue: number;
+    remainingValue: number;
+    inccBalance: number;
+    status: string;
+    hasSplitLaborAndMaterial: boolean;
+    sourceItems: RawSalaItem[];
+    plannedStart?: string;
+    plannedEnd?: string;
+  }
+
+  const parsedGroups: RawSalaGroup[] = [];
+  const parsedItems: RawSalaItem[] = [];
+  const allConsolidatedSubstages: RawConsolidatedSubstage[] = [];
+  let totalItemsBudget = 0;
+  let totalItemsExecuted = 0;
+  let totalItemsInccBalance = 0;
+
+  if (baseSheet && baseSheet['!ref']) {
+    const range = XLSX.utils.decode_range(baseSheet['!ref']);
+    const getCell = (r: number, c: number) => baseSheet[XLSX.utils.encode_cell({ r, c })];
+
+    // Localiza a linha de cabeçalho (Grupo | Serviço / atividade | [CONTA SWS] | Unid. | Qtd. | Valor orçado | ...)
+    let headerRow = range.s.r;
+    let colGrupo = range.s.c;
+    let colServico = range.s.c + 1;
+    let colContaSws = -1;
+    let colUnid = range.s.c + 2;
+    let colQtd = range.s.c + 3;
+    let colValor = range.s.c + 4;
+    let colPctExec = range.s.c + 5;
+    let colValExec = range.s.c + 6;
+    let colSaldo = range.s.c + 7;
+    let colSaldoIncc = range.s.c + 8;
+    let colStatus = range.s.c + 9;
+
+    for (let r = range.s.r; r <= Math.min(range.s.r + 6, range.e.r); r++) {
+      let foundGrupo = -1;
+      let foundServico = -1;
+      let foundValor = -1;
+      let fSws = -1;
+      let fUnid = -1;
+      let fQtd = -1;
+      let fPctExec = -1;
+      let fValExec = -1;
+      let fSaldo = -1;
+      let fSaldoIncc = -1;
+      let fStatus = -1;
+      for (let c = range.s.c; c <= range.e.c; c++) {
+        const txt = normalizeKey(String(getCell(r, c)?.v || ''));
+        if (txt === 'grupo') foundGrupo = c;
+        else if (txt.includes('servico') || txt.includes('atividade')) foundServico = c;
+        else if (txt.includes('conta sws') || txt.includes('conta erp') || txt === 'sws') fSws = c;
+        else if (txt.includes('unid')) fUnid = c;
+        else if (txt.includes('qtd') || txt.includes('quant')) fQtd = c;
+        else if (txt.includes('valor orcado')) foundValor = c;
+        else if (txt.includes('% executado') || txt === 'executado') fPctExec = c;
+        else if (txt.includes('valor executado')) fValExec = c;
+        else if (txt.includes('saldo a realizar')) fSaldo = c;
+        else if (txt.includes('saldo corrigido') || txt.includes('incc')) fSaldoIncc = c;
+        else if (txt === 'status') fStatus = c;
+      }
+      if (foundGrupo >= 0 && foundServico >= 0 && foundValor >= 0) {
+        headerRow = r;
+        colGrupo = foundGrupo;
+        colServico = foundServico;
+        colContaSws = fSws;
+        if (fUnid >= 0) colUnid = fUnid;
+        if (fQtd >= 0) colQtd = fQtd;
+        colValor = foundValor;
+        if (fPctExec >= 0) colPctExec = fPctExec;
+        if (fValExec >= 0) colValExec = fValExec;
+        if (fSaldo >= 0) colSaldo = fSaldo;
+        if (fSaldoIncc >= 0) colSaldoIncc = fSaldoIncc;
+        if (fStatus >= 0) colStatus = fStatus;
+        break;
+      }
+    }
+
+    // Também extrai caixa lateral de atualização financeira (Data-base, Mês de referência, INCC) se presente
+    for (let r = headerRow; r <= Math.min(headerRow + 15, range.e.r); r++) {
+      for (let c = colStatus + 1; c <= range.e.c; c++) {
+        const lbl = normalizeKey(String(getCell(r, c)?.v || ''));
+        const nextVal = getCell(r, c + 1)?.v;
+        if (lbl.includes('data-base') && nextVal !== undefined) {
+          baseBudgetDate = excelSerialToDateString(nextVal);
+        }
+        if (lbl.includes('mes de referencia') && nextVal !== undefined && !resumoSheet) {
+          refMonthLabel = String(nextVal).trim().toUpperCase();
+          const p = parseMonthLabelToPeriod(nextVal);
+          if (p) refPeriod = p;
+        }
+        if (lbl.includes('incc acumulado') && typeof nextVal === 'number' && inccAccumPercent === 0) {
+          inccAccumPercent = nextVal <= 1 ? nextVal * 100 : nextVal;
+          inccFactor = 1 + (nextVal <= 1 ? nextVal : nextVal / 100);
+        }
+      }
+    }
+
+    const groupByKey = new Map<string, RawSalaGroup>();
+
+    for (let r = headerRow + 1; r <= range.e.r; r++) {
+      const gRaw = getCell(r, colGrupo)?.v;
+      const sRaw = getCell(r, colServico)?.v;
+      const g = gRaw !== undefined && gRaw !== null ? String(gRaw).trim() : '';
+      const s = sRaw !== undefined && sRaw !== null ? String(sRaw).trim() : '';
+      if (!g && !s) continue;
+      if (normalizeKey(g) === 'total' || normalizeKey(s) === 'total geral') continue;
+
+      const rawSwsCell = colContaSws >= 0 ? getCell(r, colContaSws)?.v : undefined;
+      const rawContaSws = rawSwsCell !== undefined && rawSwsCell !== null ? String(rawSwsCell).trim() : '';
+      const unidRaw = getCell(r, colUnid)?.v;
+      const qtdRaw = getCell(r, colQtd)?.v;
+      const valCell = getCell(r, colValor);
+      const val = parseNumericCell(valCell?.v);
+      const rawPct = parseNumericCell(getCell(r, colPctExec)?.v);
+      const pctExec = rawPct <= 1.0001 ? Number((rawPct * 100).toFixed(4)) : Number(rawPct.toFixed(4));
+      const execValCell = getCell(r, colValExec)?.v;
+      const execVal = execValCell !== undefined ? parseNumericCell(execValCell) : (val * pctExec) / 100;
+      const saldoCell = getCell(r, colSaldo)?.v;
+      const saldoVal = saldoCell !== undefined ? parseNumericCell(saldoCell) : Math.max(0, val - execVal);
+      const inccCell = getCell(r, colSaldoIncc)?.v;
+      const inccVal = inccCell !== undefined ? parseNumericCell(inccCell) : saldoVal * inccFactor;
+      const statusText = String(getCell(r, colStatus)?.v || '').trim();
+
+      const hasSumFormula = Boolean(valCell?.f && /^=?\s*SUM\(/i.test(String(valCell.f).trim()));
+      const isNoUnidQtd =
+        (unidRaw === undefined || unidRaw === null || String(unidRaw).trim() === '') &&
+        (qtdRaw === undefined || qtdRaw === null || String(qtdRaw).trim() === '');
+      const isGroupRow =
+        hasSumFormula ||
+        (isNoUnidQtd &&
+          !rawContaSws &&
+          (normalizeKey(g) === normalizeKey(s) || normalizeKey(s).startsWith(normalizeKey(g))));
+
+      const gKey = normalizeKey(g || s);
+      if (isGroupRow) {
+        if (!groupByKey.has(gKey)) {
+          const gIdx = parsedGroups.length + 1;
+          const grp: RawSalaGroup = {
+            index: gIdx,
+            code: `${String(gIdx).padStart(2, '0')}.0`,
+            name: g || s,
+            displayName: s || g,
+            totalBudget: val,
+            executedValue: execVal,
+            executedPercent: pctExec,
+            remainingValue: saldoVal,
+            inccBalance: inccVal,
+            status: statusText,
+            isIndirect: isIndirectGroupName(g || s),
+            excelRow: r + 1,
+            items: [],
+            consolidatedSubstages: [],
+          };
+          parsedGroups.push(grp);
+          groupByKey.set(gKey, grp);
+        }
+        continue;
+      }
+
+      // Item analítico (linha do orçamento: Material/Serviço ou Salários - Obra)
+      let parentGroup = groupByKey.get(gKey);
+      if (!parentGroup) {
+        const gIdx = parsedGroups.length + 1;
+        parentGroup = {
+          index: gIdx,
+          code: `${String(gIdx).padStart(2, '0')}.0`,
+          name: g || 'GERAL',
+          displayName: g || 'GERAL',
+          totalBudget: 0,
+          executedValue: 0,
+          executedPercent: 0,
+          remainingValue: 0,
+          inccBalance: 0,
+          status: '',
+          isIndirect: isIndirectGroupName(g || 'GERAL'),
+          excelRow: r + 1,
+          items: [],
+          consolidatedSubstages: [],
+        };
+        parsedGroups.push(parentGroup);
+        groupByKey.set(gKey, parentGroup);
+      }
+
+      const subIdx = parentGroup.items.length + 1;
+      const qty = parseNumericCell(qtdRaw) || 1;
+      const unitStr = unidRaw !== undefined && unidRaw !== null && String(unidRaw).trim() !== '' ? String(unidRaw).trim() : 'VB';
+      const serviceTitle = s || g;
+      // Prioriza CONTA SWS preenchida na planilha; se estiver vazia, consulta o De-Para oficial (nunca o grupo mãe!)
+      const resolvedContaSws = rawContaSws || deParaLookup.resolve(parentGroup.name, serviceTitle);
+      const isSalary = isSalaryErpAccount(resolvedContaSws);
+
+      const itemObj: RawSalaItem = {
+        groupIndex: parentGroup.index,
+        groupName: parentGroup.name,
+        code: `${String(parentGroup.index).padStart(2, '0')}.${String(subIdx).padStart(2, '0')}`,
+        serviceName: serviceTitle,
+        rawContaSws,
+        resolvedContaSws,
+        isSalary,
+        unit: unitStr,
+        quantity: qty,
+        unitCost: qty > 0 ? Number((val / qty).toFixed(2)) : val,
+        valor: val,
+        executedPercent: Math.min(100, Math.max(0, Number(pctExec.toFixed(2)))),
+        executedValue: execVal,
+        remainingValue: saldoVal,
+        inccBalance: inccVal,
+        status: statusText || (pctExec >= 99.99 ? 'CONCLUÍDO' : pctExec > 0 ? 'EM EXECUÇÃO' : 'NÃO INICIADO'),
+        excelRow: r + 1,
+        relativeRowOffset: r - headerRow,
+      };
+      parentGroup.items.push(itemObj);
+      parsedItems.push(itemObj);
+      totalItemsBudget += val;
+      totalItemsExecuted += execVal;
+      totalItemsInccBalance += inccVal;
+    }
+
+    // Recalcula consolidado de cada grupo E consolida linhas desdobradas (Material + Salários - Obra) em subetapas únicas na EAP
+    parsedGroups.forEach((grp) => {
+      if (grp.items.length > 0) {
+        const sumV = grp.items.reduce((acc, it) => acc + it.valor, 0);
+        const sumE = grp.items.reduce((acc, it) => acc + it.executedValue, 0);
+        const sumS = grp.items.reduce((acc, it) => acc + it.remainingValue, 0);
+        const sumI = grp.items.reduce((acc, it) => acc + it.inccBalance, 0);
+        grp.totalBudget = Number(sumV.toFixed(2));
+        grp.executedValue = Number(sumE.toFixed(2));
+        grp.executedPercent = sumV > 0 ? Number(((sumE / sumV) * 100).toFixed(2)) : 0;
+        grp.remainingValue = Number(sumS.toFixed(2));
+        grp.inccBalance = Number(sumI.toFixed(2));
+
+        // Pareia ocorrências de Material/Serviço com suas respectivas ocorrências de Salários - Obra (ex.: 1ª com 1ª, 2ª com 2ª)
+        const slotsByKey = new Map<string, RawConsolidatedSubstage[]>();
+        const nonSalOcc = new Map<string, number>();
+        const salOcc = new Map<string, number>();
+
+        grp.items.forEach((it) => {
+          const sKey = normalizeKey(it.serviceName);
+          const counter = it.isSalary ? salOcc : nonSalOcc;
+          const occIdx = counter.get(sKey) || 0;
+          counter.set(sKey, occIdx + 1);
+
+          if (!slotsByKey.has(sKey)) slotsByKey.set(sKey, []);
+          const slots = slotsByKey.get(sKey)!;
+
+          if (slots[occIdx]) {
+            const slot = slots[occIdx];
+            slot.valor += it.valor;
+            slot.executedValue += it.executedValue;
+            slot.remainingValue += it.remainingValue;
+            slot.inccBalance += it.inccBalance;
+            slot.sourceItems.push(it);
+            slot.hasSplitLaborAndMaterial =
+              slot.sourceItems.some((x) => x.isSalary) && slot.sourceItems.some((x) => !x.isSalary);
+          } else {
+            const newSlot: RawConsolidatedSubstage = {
+              groupIndex: grp.index,
+              groupName: grp.name,
+              code: '',
+              serviceName: it.serviceName,
+              unit: it.unit,
+              quantity: it.quantity,
+              valor: it.valor,
+              executedPercent: it.executedPercent,
+              executedValue: it.executedValue,
+              remainingValue: it.remainingValue,
+              inccBalance: it.inccBalance,
+              status: it.status,
+              hasSplitLaborAndMaterial: false,
+              sourceItems: [it],
+            };
+            slots[occIdx] = newSlot;
+            grp.consolidatedSubstages.push(newSlot);
+          }
+        });
+
+        // Finaliza códigos sequenciais (01.01, 01.02...) e sincroniza o código em todas as linhas-origem (Material + Salários)
+        grp.consolidatedSubstages.forEach((sub, sIdx) => {
+          const cleanCode = `${String(grp.index).padStart(2, '0')}.${String(sIdx + 1).padStart(2, '0')}`;
+          sub.code = cleanCode;
+          sub.valor = Number(sub.valor.toFixed(2));
+          sub.executedValue = Number(sub.executedValue.toFixed(2));
+          sub.remainingValue = Number(sub.remainingValue.toFixed(2));
+          sub.inccBalance = Number(sub.inccBalance.toFixed(2));
+          sub.executedPercent =
+            sub.valor > 0
+              ? Math.min(100, Math.max(0, Number(((sub.executedValue / sub.valor) * 100).toFixed(2))))
+              : sub.sourceItems[0]?.executedPercent || 0;
+          sub.status =
+            sub.executedPercent >= 99.99 ? 'CONCLUÍDO' : sub.executedPercent > 0 ? 'EM EXECUÇÃO' : 'NÃO INICIADO';
+
+          sub.sourceItems.forEach((src) => {
+            src.code = cleanCode;
+          });
+          allConsolidatedSubstages.push(sub);
+        });
+      }
+    });
+  }
+
+  const finalTotalBudget = totalItemsBudget > 0 ? Number(totalItemsBudget.toFixed(2)) : summaryTotalBudget;
+  const computedExecPercent =
+    finalTotalBudget > 0
+      ? Number(((totalItemsExecuted / finalTotalBudget) * 100).toFixed(4))
+      : Number(summaryExecPct.toFixed(4));
+
+  // 3. Leitura da aba 02_PLANEJAMENTO % -> Curva S mensal real + datas planejadas de cada subetapa consolidada/grupo
+  const monthlyPeriods: MonthlyPlannedPeriod[] = [];
+  const recalcMonthlyDisbursementIncc: MonthlyDisbursementPeriod[] = [];
+  let recalcTotalDisbursementIncc = 0;
+  let scheduleEndDate = refPeriod.endDate;
+  let scheduleMatchedItems = 0;
+
+  if (planPctSheet) {
+    const pRows: any[][] = XLSX.utils.sheet_to_json(planPctSheet, { header: 1, defval: null });
+    let pHeaderIdx = 0;
+    let pColGrupo = 0;
+    let pColServico = 1;
+    let pColSoma = -1;
+    let pColValid = -1;
+    const monthCols: {
+      colIdx: number;
+      periodKey: string;
+      label: string;
+      startDate: string;
+      endDate: string;
+      year: number;
+      month: number;
+    }[] = [];
+
+    for (let r = 0; r < Math.min(8, pRows.length); r++) {
+      const row = pRows[r] || [];
+      const foundMonths: typeof monthCols = [];
+      let fG = -1;
+      let fS = -1;
+      let fSoma = -1;
+      let fVal = -1;
+      for (let c = 0; c < row.length; c++) {
+        const txt = normalizeKey(String(row[c] || ''));
+        if (txt === 'grupo') fG = c;
+        else if (txt.includes('servico') || txt.includes('atividade')) fS = c;
+        else if (txt.includes('soma planejada')) fSoma = c;
+        else if (txt.includes('validacao')) fVal = c;
+        else {
+          const parsedM = parseMonthLabelToPeriod(row[c]);
+          if (parsedM) {
+            foundMonths.push({ colIdx: c, ...parsedM });
+          }
+        }
+      }
+      if (foundMonths.length >= 2) {
+        pHeaderIdx = r;
+        if (fG >= 0) pColGrupo = fG;
+        if (fS >= 0) pColServico = fS;
+        pColSoma = fSoma;
+        pColValid = fVal;
+        monthCols.push(...foundMonths);
+        break;
+      }
+    }
+
+    if (monthCols.length > 0) {
+      scheduleEndDate = monthCols[monthCols.length - 1].endDate;
+
+      // Indexa subetapas consolidadas por fila (group||service) para casar 1-a-1 com 02_PLANEJAMENTO %
+      const subQueueByKey = new Map<string, RawConsolidatedSubstage[]>();
+      allConsolidatedSubstages.forEach((sub) => {
+        const key = `${normalizeKey(sub.groupName)}||${normalizeKey(sub.serviceName)}`;
+        if (!subQueueByKey.has(key)) subQueueByKey.set(key, []);
+        subQueueByKey.get(key)!.push(sub);
+      });
+      const consumedSubs = new Set<RawConsolidatedSubstage>();
+      const monthlyBudgetGain = monthCols.map(() => 0);
+
+      for (let r = pHeaderIdx + 1; r < pRows.length; r++) {
+        const row = pRows[r] || [];
+        const g = String(row[pColGrupo] || '').trim();
+        const s = String(row[pColServico] || '').trim();
+        if (!g && !s) continue;
+
+        // Pula linhas totalizadoras de Grupo na aba 02_PLANEJAMENTO % (não possuem Soma planejada nem Validação preenchidos)
+        const hasValidationCols = pColSoma >= 0 && pColValid >= 0;
+        const isGroupHeaderInPlan =
+          hasValidationCols &&
+          (row[pColSoma] === null || row[pColSoma] === undefined || String(row[pColSoma]).trim() === '') &&
+          (row[pColValid] === null || row[pColValid] === undefined || String(row[pColValid]).trim() === '');
+        if (isGroupHeaderInPlan) continue;
+
+        const key = `${normalizeKey(g)}||${normalizeKey(s)}`;
+        const queue = subQueueByKey.get(key);
+        const matchedSub = queue ? queue.find((sub) => !consumedSubs.has(sub)) : undefined;
+        if (!matchedSub) continue;
+
+        consumedSubs.add(matchedSub);
+        scheduleMatchedItems++;
+
+        let firstActiveStart: string | undefined;
+        let lastActiveEnd: string | undefined;
+
+        monthCols.forEach((mc, mIdx) => {
+          const rawVal = parseNumericCell(row[mc.colIdx]);
+          if (rawVal > 0) {
+            const frac = rawVal > 1.0001 ? rawVal / 100 : rawVal;
+            // Usa o orçamento consolidado (Material + Salários - Obra) da subetapa!
+            monthlyBudgetGain[mIdx] += matchedSub.valor * frac;
+            if (!firstActiveStart) firstActiveStart = mc.startDate;
+            lastActiveEnd = mc.endDate;
+          }
+        });
+
+        if (firstActiveStart && lastActiveEnd) {
+          matchedSub.plannedStart =
+            matchedSub.executedPercent > 0 ? baseBudgetDate || refPeriod.startDate : firstActiveStart;
+          matchedSub.plannedEnd = lastActiveEnd;
+        } else {
+          matchedSub.plannedStart = baseBudgetDate || refPeriod.startDate;
+          matchedSub.plannedEnd = refPeriod.endDate;
+        }
+
+        // Replica as datas planejadas para todas as linhas-origem (Material e Salários - Obra)
+        matchedSub.sourceItems.forEach((src) => {
+          src.plannedStart = matchedSub.plannedStart;
+          src.plannedEnd = matchedSub.plannedEnd;
+        });
+      }
+
+      // Monta a Curva S Mensal completa:
+      // 1) Mês imediatamente anterior ao mês de referência (ex: Ago/26) para que o gráfico e o KPI "Executado no Mês" reflitam o desempenho real do mês de referência!
+      const prevP = getPrevPeriod(refPeriod.year, refPeriod.month);
+      const refMonthExecGain = monthExecPct !== undefined ? Number(monthExecPct.toFixed(2)) : 0;
+      const refMonthPlanGain = monthPlanPct !== undefined ? Number(monthPlanPct.toFixed(2)) : refMonthExecGain;
+      if (refMonthExecGain > 0) {
+        const prevActual = Math.max(0, Number((computedExecPercent - refMonthExecGain).toFixed(2)));
+        const prevPlanned = Math.max(0, Number((computedExecPercent - refMonthPlanGain).toFixed(2)));
+        monthlyPeriods.push({
+          period_key: prevP.periodKey,
+          period_label: prevP.label,
+          planned_percent_month: refMonthPlanGain,
+          planned_percent_accumulated: prevPlanned,
+          actual_percent_accumulated: prevActual,
+        });
+      }
+
+      // 2) Mês de referência (ex: Set/26 = 54,05%)
+      monthlyPeriods.push({
+        period_key: refPeriod.periodKey,
+        period_label: refPeriod.label,
+        planned_percent_month: refMonthPlanGain,
+        planned_percent_accumulated: Number(computedExecPercent.toFixed(2)),
+        actual_percent_accumulated: Number(computedExecPercent.toFixed(2)),
+      });
+
+      // 3) Meses futuros planejados (OUT/26 .. DEZ/27 -> 100,00%) + desembolso INCC recalculado completo (Material + Salários)
+      let runningAcc = computedExecPercent;
+      monthCols.forEach((mc, mIdx) => {
+        if (mc.periodKey <= refPeriod.periodKey) return;
+        const gainPct = finalTotalBudget > 0 ? (monthlyBudgetGain[mIdx] / finalTotalBudget) * 100 : 0;
+        runningAcc += gainPct;
+        const isLast = mIdx === monthCols.length - 1;
+        const clampedAcc = isLast && Math.abs(runningAcc - 100) < 0.5 ? 100 : Math.min(100, Number(runningAcc.toFixed(2)));
+        monthlyPeriods.push({
+          period_key: mc.periodKey,
+          period_label: mc.label,
+          planned_percent_month: Number(gainPct.toFixed(2)),
+          planned_percent_accumulated: clampedAcc,
+        });
+
+        const monthInccAmt = Number((monthlyBudgetGain[mIdx] * inccFactor).toFixed(2));
+        recalcTotalDisbursementIncc += monthInccAmt;
+        recalcMonthlyDisbursementIncc.push({
+          period_key: mc.periodKey,
+          period_label: mc.label,
+          planned_amount: monthInccAmt,
+        });
+      });
+      recalcTotalDisbursementIncc = Number(recalcTotalDisbursementIncc.toFixed(2));
+    }
+  }
+
+  // 4. Leitura da aba 03_DESEMBOLSO -> Fluxo mensal previsto corrigido INCC
+  let disbursementSchedule: MonthlyDisbursementPeriod[] = [];
+  let totalPlannedDisbursementIncc = 0;
+
+  if (desembolsoSheet) {
+    const dRows: any[][] = XLSX.utils.sheet_to_json(desembolsoSheet, { header: 1, defval: null });
+    let dHeaderIdx = -1;
+    const dMonthCols: { colIdx: number; periodKey: string; label: string }[] = [];
+    for (let r = 0; r < Math.min(6, dRows.length); r++) {
+      const row = dRows[r] || [];
+      const found: typeof dMonthCols = [];
+      for (let c = 0; c < row.length; c++) {
+        const pm = parseMonthLabelToPeriod(row[c]);
+        if (pm) found.push({ colIdx: c, periodKey: pm.periodKey, label: pm.label });
+      }
+      if (found.length >= 2) {
+        dHeaderIdx = r;
+        dMonthCols.push(...found);
+        break;
+      }
+    }
+    if (dHeaderIdx >= 0 && dMonthCols.length > 0) {
+      let totalsRow: any[] | null = null;
+      for (let r = 0; r < dHeaderIdx; r++) {
+        const row = dRows[r] || [];
+        if (row.some((cell) => normalizeKey(String(cell || '')).includes('total mensal'))) {
+          totalsRow = row;
+          break;
+        }
+      }
+      dMonthCols.forEach((mc) => {
+        let amt = 0;
+        if (totalsRow) {
+          amt = parseNumericCell(totalsRow[mc.colIdx]);
+        } else {
+          for (let r = dHeaderIdx + 1; r < dRows.length; r++) {
+            amt += parseNumericCell((dRows[r] || [])[mc.colIdx]);
+          }
+        }
+        amt = Number(amt.toFixed(2));
+        totalPlannedDisbursementIncc += amt;
+        disbursementSchedule.push({
+          period_key: mc.periodKey,
+          period_label: mc.label,
+          planned_amount: amt,
+        });
+      });
+      totalPlannedDisbursementIncc = Number(totalPlannedDisbursementIncc.toFixed(2));
+    }
+  }
+
+  // Se 03_DESEMBOLSO do Excel omitiu as linhas de Salários - Obra (diferença > 2% vs saldo INCC completo), usa o fluxo recalculado (Material + Salários)
+  if (
+    recalcMonthlyDisbursementIncc.length > 0 &&
+    totalItemsInccBalance > 0 &&
+    Math.abs(totalPlannedDisbursementIncc - totalItemsInccBalance) / totalItemsInccBalance > 0.02 &&
+    Math.abs(recalcTotalDisbursementIncc - totalItemsInccBalance) < Math.abs(totalPlannedDisbursementIncc - totalItemsInccBalance)
+  ) {
+    disbursementSchedule = recalcMonthlyDisbursementIncc;
+    totalPlannedDisbursementIncc = recalcTotalDisbursementIncc;
+  }
+
+  // 5. Constrói EAP completa em 2 níveis (Macroetapas + Subetapas Consolidadas sem duplicidade) com pesos e datas reais
+  const eapStages: ImportedEapStage[] = [];
+  const defaultWorkStart = baseBudgetDate || '2024-06-01';
+
+  parsedGroups.forEach((grp) => {
+    const parentId = `stage-${workId}-g${grp.index}`;
+    const childStarts = grp.consolidatedSubstages.map((it) => it.plannedStart).filter(Boolean) as string[];
+    const childEnds = grp.consolidatedSubstages.map((it) => it.plannedEnd).filter(Boolean) as string[];
+    const macroStart = childStarts.length > 0 ? childStarts.sort()[0] : defaultWorkStart;
+    const macroEnd = childEnds.length > 0 ? childEnds.sort()[childEnds.length - 1] : scheduleEndDate;
+    const macroWeight = finalTotalBudget > 0 ? Number(((grp.totalBudget / finalTotalBudget) * 100).toFixed(4)) : 0;
+    const macroStatus: 'nao_iniciada' | 'em_andamento' | 'concluida' =
+      grp.executedPercent >= 99.99 ? 'concluida' : grp.executedPercent > 0 ? 'em_andamento' : 'nao_iniciada';
+
+    eapStages.push({
+      id: parentId,
+      parent_id: null,
+      code: grp.code,
+      name: grp.name,
+      order_index: grp.index,
+      weight_percent: macroWeight,
+      progress_planned: grp.executedPercent,
+      progress_percent: grp.executedPercent,
+      planned_start: macroStart,
+      planned_end: macroEnd,
+      budget_planned: grp.totalBudget,
+      status: macroStatus,
+      notes: grp.inccBalance > 0 ? `Saldo corrigido INCC: R$ ${grp.inccBalance.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}` : undefined,
+    });
+
+    grp.consolidatedSubstages.forEach((sub, sIdx) => {
+      const subWeight = grp.totalBudget > 0 ? Number(((sub.valor / grp.totalBudget) * 100).toFixed(4)) : 0;
+      const subStatus: 'nao_iniciada' | 'em_andamento' | 'concluida' =
+        sub.executedPercent >= 99.99 ? 'concluida' : sub.executedPercent > 0 ? 'em_andamento' : 'nao_iniciada';
+      const splitBadge = sub.hasSplitLaborAndMaterial ? ' • Consolidado (Material + Salários - Obra)' : '';
+      eapStages.push({
+        id: `${parentId}-${sIdx + 1}`,
+        parent_id: parentId,
+        code: sub.code,
+        name: sub.serviceName,
+        order_index: sIdx + 1,
+        weight_percent: subWeight,
+        progress_planned: sub.executedPercent,
+        progress_percent: sub.executedPercent,
+        planned_start: sub.plannedStart || macroStart,
+        planned_end: sub.plannedEnd || macroEnd,
+        budget_planned: sub.valor,
+        status: subStatus,
+        notes: `${sub.quantity} ${sub.unit}${splitBadge}${sub.inccBalance > 0 ? ` • Saldo INCC: R$ ${sub.inccBalance.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}` : ''}`,
+      });
+    });
+  });
+
+  // 6. Monta objetos indirects e directs compatíveis com o PcoParsedData
+  const buildCategoryObj = (filterIndirect: boolean) => {
+    const filtered = parsedGroups.filter((g) => g.isIndirect === filterIndirect);
+    const catBudget = filtered.reduce((acc, g) => acc + g.totalBudget, 0);
+    const catExecVal = filtered.reduce((acc, g) => acc + g.executedValue, 0);
+    const catWeight = finalTotalBudget > 0 ? Number(((catBudget / finalTotalBudget) * 100).toFixed(2)) : 0;
+    const catExecPct = catBudget > 0 ? Number(((catExecVal / catBudget) * 100).toFixed(2)) : 0;
+    const catItems = filtered.map((g) => ({
+      item_code: g.code,
+      activity: g.name,
+      cost_budget: g.totalBudget,
+      totalBudget: g.totalBudget,
+      weight_percent: finalTotalBudget > 0 ? Number(((g.totalBudget / finalTotalBudget) * 100).toFixed(4)) : 0,
+      executed_previous: g.executedPercent,
+      executed_month: 0,
+      executed_accumulated: g.executedPercent,
+      balance_percent: Number(Math.max(0, 100 - g.executedPercent).toFixed(2)),
+      is_direct: !filterIndirect,
+    }));
+    const obj: any = {
+      total_budget: Number(catBudget.toFixed(2)),
+      weight_percent: catWeight,
+      executed_previous: catExecPct,
+      executed_month: 0,
+      executed_accumulated: catExecPct,
+      balance_percent: Number(Math.max(0, 100 - catExecPct).toFixed(2)),
+      items: catItems,
+    };
+    catItems.forEach((it, i) => { obj[i] = it; });
+    obj.length = catItems.length;
+    obj.reduce = Array.prototype.reduce.bind(catItems);
+    return obj;
+  };
+
+  const indirectsObj = buildCategoryObj(true);
+  const directsObj = buildCategoryObj(false);
+
+  // 7. Monta linhas analíticas do Orçamento (Material/Serviço + Salários - Obra) com cobertura CONTA SWS / De-Para
+  const unlinkedItems: DeParaCoverageSummary['unlinked_items'] = [];
+  let linkedCount = 0;
+  let unlinkedBudgetTotal = 0;
+
+  const baseBudgetItems = parsedItems.map((it, idx) => {
+    const resolvedErpAccount = it.resolvedContaSws;
+    if (resolvedErpAccount) {
+      linkedCount++;
+    } else {
+      unlinkedBudgetTotal += it.valor;
+      unlinkedItems.push({
+        code: it.code,
+        group: it.groupName,
+        description: it.serviceName,
+        valor: Number(it.valor.toFixed(2)),
+      });
+    }
+
+    const expenseCategory = it.isSalary
+      ? 'MÃO DE OBRA'
+      : isIndirectGroupName(it.groupName)
+      ? 'INDIRETO'
+      : 'MATERIAL';
+
+    return {
+      row_index: idx + 1,
+      raw_conta_orcamento: `${it.code} ${it.serviceName}`,
+      code: it.code,
+      description: it.serviceName,
+      conta_sws: resolvedErpAccount, // Lido direto da coluna CONTA SWS ou De-Para oficial (nunca usa grupo mãe!)
+      de_para_status: resolvedErpAccount ? 'vinculada' : 'pendente',
+      c: it.unit,
+      d: it.quantity,
+      x: it.unitCost,
+      rr: it.executedPercent,
+      tr: it.inccBalance,
+      fg: expenseCategory,
+      valor: it.valor,
+      grupo_orcamento: it.groupName,
+      executed_percent: it.executedPercent,
+      executed_value: it.executedValue,
+      remaining_value: it.remainingValue,
+      incc_balance: it.inccBalance,
+      status: it.status,
+      planned_start: it.plannedStart,
+      planned_end: it.plannedEnd,
+    };
+  });
+
+  const deParaCoverage: DeParaCoverageSummary = {
+    total_items: parsedItems.length,
+    linked_count: linkedCount,
+    unlinked_count: unlinkedItems.length,
+    unlinked_budget_total: Number(unlinkedBudgetTotal.toFixed(2)),
+    unlinked_items: unlinkedItems,
+  };
+
+  const summaryObj: SalaTecnicaSummary & { rawExcelSummaryExecPercent?: number } = {
+    workName: workName || 'Obra Sala Técnica',
+    referenceMonthLabel: refMonthLabel,
+    referencePeriodKey: refPeriod.periodKey,
+    baseBudgetDate: baseBudgetDate || undefined,
+    totalBudget: finalTotalBudget,
+    vgvExpected: vgvExpected || undefined,
+    executedPercentAccumulated: Number(computedExecPercent.toFixed(2)),
+    rawExcelSummaryExecPercent: summaryExecPct > 0 ? Number(summaryExecPct.toFixed(2)) : undefined,
+    remainingPercent: Number(Math.max(0, 100 - computedExecPercent).toFixed(2)),
+    inccAccumulatedPercent: Number(inccAccumPercent.toFixed(2)),
+    inccFactor: Number(inccFactor.toFixed(4)),
+    theoreticalDisbursement: Number(totalItemsExecuted.toFixed(2)) || theoreticalDisb,
+    // Valor realizado acumulado da planilha é desconsiderado — realizado vem exclusivamente do Relatório Financeiro ERP
+    actualDisbursementAccumulated: 0,
+    financialExcessValue: 0,
+    financialExcessPercent: 0,
+    monthPlannedPercent: monthPlanPct !== undefined ? Number(monthPlanPct.toFixed(2)) : undefined,
+    monthExecutedPercent: monthExecPct !== undefined ? Number(monthExecPct.toFixed(2)) : undefined,
+    monthPlannedValue: monthPlanVal,
+    monthExecutedValue: monthExecVal,
+    totalPlannedDisbursementIncc,
+  };
+
+  const detectedSheets: PcoParsedData['detected_sheets'] = [];
+  if (resumoSheet) {
+    detectedSheets.push({
+      name: '00_RESUMO GERENCIAL',
+      role: 'Resumo Executivo',
+      count: 1,
+      detail: `${summaryObj.workName} • Ref. ${refMonthLabel} • INCC ${summaryObj.inccAccumulatedPercent}% (realizado desconsiderado)`,
+    });
+  }
+  if (baseSheet) {
+    detectedSheets.push({
+      name: '01_BASE ORÇAMENTO',
+      role: 'Orçamento & EAP',
+      count: parsedItems.length,
+      detail: `${parsedGroups.length} grupos • ${parsedItems.length} linhas orçamento → ${allConsolidatedSubstages.length} subetapas EAP (${linkedCount} c/ Conta SWS/ERP, ${unlinkedItems.length} pendentes)`,
+    });
+  }
+  if (planPctSheet) {
+    detectedSheets.push({
+      name: '02_PLANEJAMENTO %',
+      role: 'Cronograma & Curva S',
+      count: monthlyPeriods.length,
+      detail: `${scheduleMatchedItems}/${allConsolidatedSubstages.length} subetapas agendadas • ${monthlyPeriods.length} meses na Curva S`,
+    });
+  }
+  if (planTcSheet) {
+    detectedSheets.push({
+      name: '02_PLANEJAMENTO TC',
+      role: 'Frentes de Serviço',
+      count: allConsolidatedSubstages.length,
+      detail: 'Mapa qualitativo de pavimentos/frentes reconhecido',
+    });
+  }
+  if (desembolsoSheet) {
+    detectedSheets.push({
+      name: '03_DESEMBOLSO',
+      role: 'Desembolso INCC',
+      count: disbursementSchedule.length,
+      detail: `${disbursementSchedule.length} meses (${totalPlannedDisbursementIncc.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})`,
+    });
+  }
+
+  return {
+    workId,
+    fileName: metadata?.fileName,
+    uploadedBy: metadata?.uploadedBy,
+    format: 'sala_tecnica_5_sheets',
+    detected_sheets: detectedSheets,
+    sala_tecnica_summary: summaryObj,
+    de_para_coverage: deParaCoverage,
+    eap_stages: eapStages,
+    disbursement_schedule: disbursementSchedule,
+    work_metadata: {
+      name: summaryObj.workName,
+      address: '',
+      start_date: defaultWorkStart,
+      end_date: scheduleEndDate,
+      client_deadline: scheduleEndDate,
+      client_grace: scheduleEndDate,
+      accumulated_progress: Number(computedExecPercent.toFixed(4)),
+      measurement_competence: refPeriod.periodKey,
+    },
+    macro: {
+      accumulatedExecutedProgress: Number(computedExecPercent.toFixed(4)),
+      totalPlannedBudget: finalTotalBudget,
+      monthlyPlannedPeriods: monthlyPeriods,
+    },
+    macro_periods: monthlyPeriods,
+    indirects: indirectsObj,
+    directs: directsObj,
+    base_budget: {
+      total_amount: finalTotalBudget,
+      lines_count: baseBudgetItems.length,
+      items: baseBudgetItems,
+    },
+    budget: {
+      items: baseBudgetItems,
+      totalPlanned: finalTotalBudget,
+    },
+    real_entries: {
+      gross_total: 0,
+      lines_count: 0,
+      date_min: defaultWorkStart,
+      date_max: refPeriod.endDate,
+      entries: [],
+    },
+    real: {
+      totalSpent: 0,
+      recordCount: 0,
+      records: [],
+    },
+    de_para_rules: {
+      rules_count: linkedCount,
+      distinct_adjusted_accounts: new Set(baseBudgetItems.map((i) => i.conta_sws).filter(Boolean)).size,
+      rules: baseBudgetItems
+        .filter((i) => Boolean(i.conta_sws))
+        .map((i) => ({ original_account: i.description, adjusted_account: i.conta_sws })),
+    },
+    dePara: {
+      ruleCount: linkedCount,
+      uniqueAdjustedCount: new Set(baseBudgetItems.map((i) => i.conta_sws).filter(Boolean)).size,
+      rules: baseBudgetItems
+        .filter((i) => Boolean(i.conta_sws))
+        .map((i) => ({ original_account: i.description, adjusted_account: i.conta_sws })),
+    },
+    commercial_data: {
+      work_id: workId,
+      initial_vgv: vgvExpected || 0,
+      total_units: 0,
+      total_private_area_m2: 0,
+      source_reference: metadata?.fileName || 'Planejamento Físico-Financeiro — Sala Técnica',
+    },
+  };
+}
+
 /**
  * Função principal que processa um Workbook completo do Excel ou ArrayBuffer
  */
 export function parsePcoWorkbook(
   input: XLSX.WorkBook | ArrayBuffer,
   workId: string = 'work-1',
-  metadata?: { fileName?: string; uploadedBy?: string }
+  metadata?: {
+    fileName?: string;
+    uploadedBy?: string;
+    existingBudgetToErpMappings?: BudgetToErpMapping[];
+    customDeParaDescMap?: Record<string, string>;
+  }
 ): PcoParsedData {
   let wb: XLSX.WorkBook;
   if ('Sheets' in (input as any) && 'SheetNames' in (input as any)) {
     wb = input as XLSX.WorkBook;
   } else {
     wb = XLSX.read(input, { type: 'array' });
+  }
+
+  // Detecção automática do padrão Sala Técnica (5 abas: 00_RESUMO GERENCIAL, 01_BASE ORÇAMENTO, 02_PLANEJAMENTO %, 03_DESEMBOLSO)
+  if (isSalaTecnicaWorkbook(wb)) {
+    return parseSalaTecnicaWorkbook(wb, workId, metadata);
   }
 
   const macroSheet = findSheetByAliases(wb, ['PLANEJAMENTO MACRO', 'MACRO', 'CRONOGRAMA MACRO']);

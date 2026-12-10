@@ -1,10 +1,14 @@
 import { supabase, isSupabaseConfigured, logAudit } from './supabase';
 import type {
   Work,
+  Stage,
   IncurredCost,
   Revenue,
   BudgetAccount,
   ErpToBudgetTotalizerMapping,
+  MonthlyPlannedPeriod,
+  MonthlyDisbursementPeriod,
+  SalaTecnicaSummary,
 } from '../types';
 
 /**
@@ -66,18 +70,24 @@ export function toSupabaseBudgetVersionUuid(workId: string): string {
   return 'c' + workUuid.slice(1);
 }
 
+export interface WorkCloudMetadataPayload {
+  activeCompetency?: string;
+  updatedAt?: string;
+  snapshots?: Record<string, Record<string, number>>;
+  history?: any[];
+  customStages?: Stage[];
+  macroPeriods?: MonthlyPlannedPeriod[];
+  disbursementSchedule?: MonthlyDisbursementPeriod[];
+  salaTecnicaSummary?: SalaTecnicaSummary;
+}
+
 export interface SupabaseSyncData {
   works: Work[];
   incurredCosts: IncurredCost[];
   revenues: Revenue[];
   budgetAccounts: BudgetAccount[];
   erpToBudgetTotalizerMappings: ErpToBudgetTotalizerMapping[];
-  cloudSnapshotsByWork: Record<string, {
-    activeCompetency?: string;
-    updatedAt?: string;
-    snapshots?: Record<string, Record<string, number>>;
-    history?: any[];
-  }>;
+  cloudSnapshotsByWork: Record<string, WorkCloudMetadataPayload>;
   meta: {
     totalEntries: number;
     totalAmount: number;
@@ -91,11 +101,7 @@ const SNAPSHOT_META_END = '-->';
 
 export function extractWorkCloudSnapshots(rawNotes?: string | null): {
   cleanNotes: string;
-  activeCompetency?: string;
-  updatedAt?: string;
-  snapshots?: Record<string, Record<string, number>>;
-  history?: any[];
-} {
+} & WorkCloudMetadataPayload {
   if (!rawNotes) return { cleanNotes: '' };
   const idx = rawNotes.indexOf(SNAPSHOT_META_DELIMITER);
   if (idx === -1) return { cleanNotes: rawNotes };
@@ -111,6 +117,10 @@ export function extractWorkCloudSnapshots(rawNotes?: string | null): {
       updatedAt: parsed?.updatedAt,
       snapshots: parsed?.snapshots,
       history: parsed?.history,
+      customStages: Array.isArray(parsed?.customStages) ? parsed.customStages : undefined,
+      macroPeriods: Array.isArray(parsed?.macroPeriods) ? parsed.macroPeriods : undefined,
+      disbursementSchedule: Array.isArray(parsed?.disbursementSchedule) ? parsed.disbursementSchedule : undefined,
+      salaTecnicaSummary: parsed?.salaTecnicaSummary || undefined,
     };
   } catch {
     return { cleanNotes };
@@ -119,19 +129,21 @@ export function extractWorkCloudSnapshots(rawNotes?: string | null): {
 
 export function embedWorkCloudSnapshots(
   cleanNotes: string | undefined | null,
-  payload?: {
-    activeCompetency?: string;
-    updatedAt?: string;
-    snapshots?: Record<string, Record<string, number>>;
-    history?: any[];
-  }
+  payload?: WorkCloudMetadataPayload
 ): string | null {
   const base = (cleanNotes || '').split(SNAPSHOT_META_DELIMITER)[0].trim();
-  if (!payload || (!payload.snapshots && !payload.activeCompetency)) {
+  const hasAny =
+    payload &&
+    (payload.snapshots ||
+      payload.activeCompetency ||
+      (payload.customStages && payload.customStages.length > 0) ||
+      (payload.macroPeriods && payload.macroPeriods.length > 0) ||
+      (payload.disbursementSchedule && payload.disbursementSchedule.length > 0));
+  if (!hasAny) {
     return base || null;
   }
   try {
-    const stampedPayload = {
+    const stampedPayload: WorkCloudMetadataPayload = {
       ...payload,
       updatedAt: payload.updatedAt || new Date().toISOString(),
     };
@@ -257,12 +269,23 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSyncData | null> {
     const mappedWorks: Work[] = (dbWorks || []).map((w: any, idx: number) => {
       const frontId = toFrontendWorkId(w.id, w.code);
       const extracted = extractWorkCloudSnapshots(w.notes);
-      if (extracted.snapshots || extracted.activeCompetency || extracted.history) {
+      if (
+        extracted.snapshots ||
+        extracted.activeCompetency ||
+        extracted.history ||
+        extracted.customStages ||
+        extracted.macroPeriods ||
+        extracted.disbursementSchedule
+      ) {
         cloudSnapshotsByWork[frontId] = {
           activeCompetency: extracted.activeCompetency,
           updatedAt: extracted.updatedAt,
           snapshots: extracted.snapshots,
           history: extracted.history,
+          customStages: extracted.customStages,
+          macroPeriods: extracted.macroPeriods,
+          disbursementSchedule: extracted.disbursementSchedule,
+          salaTecnicaSummary: extracted.salaTecnicaSummary,
         };
       }
       return {
@@ -381,7 +404,7 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSyncData | null> {
         physical_weight_percent: Number(ba.physical_weight_percent || 0),
         progress_planned: resolvedWorkId === 'work-1' ? 48.59 : 0,
         progress_actual: resolvedWorkId === 'work-1' ? 46.22 : 0,
-        erp_account: ba.sws_erp_account,
+        erp_account: ba.sws_erp_account || '',
         expense_type: ba.cost_composition,
         status: 'aprovado' as any,
         created_at: ba.created_at || new Date().toISOString(),
@@ -425,12 +448,7 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSyncData | null> {
  */
 export async function saveWorkToSupabase(
   work: Work,
-  cloudSnapshotPayload?: {
-    activeCompetency?: string;
-    updatedAt?: string;
-    snapshots?: Record<string, Record<string, number>>;
-    history?: any[];
-  }
+  cloudSnapshotPayload?: WorkCloudMetadataPayload
 ): Promise<{ success: boolean; supabaseWorkUuid: string; error?: string }> {
   const supabaseWorkUuid = toSupabaseWorkUuid(work.id);
   if (!isSupabaseConfigured() || !supabase) {
@@ -438,9 +456,42 @@ export async function saveWorkToSupabase(
   }
 
   try {
+    // Recupera metadados importados salvos localmente (EAP customizada, Curva S, Desembolso) para nunca perdê-los em saves parciais
+    let localCustomStages: Stage[] | undefined;
+    let localMacroPeriods: MonthlyPlannedPeriod[] | undefined;
+    let localDisbursement: MonthlyDisbursementPeriod[] | undefined;
+    try {
+      const eapRaw = localStorage.getItem('gestao_obras_custom_eap_stages_by_work');
+      if (eapRaw) {
+        const parsedEap = JSON.parse(eapRaw);
+        if (Array.isArray(parsedEap?.[work.id]) && parsedEap[work.id].length > 0) {
+          localCustomStages = parsedEap[work.id];
+        }
+      }
+      const mpRaw = localStorage.getItem('gestao_obras_macro_periods_by_work');
+      if (mpRaw) {
+        const parsedMp = JSON.parse(mpRaw);
+        if (Array.isArray(parsedMp?.[work.id]) && parsedMp[work.id].length > 0) {
+          localMacroPeriods = parsedMp[work.id];
+        }
+      }
+      const disbRaw = localStorage.getItem('gestao_obras_disbursement_by_work');
+      if (disbRaw) {
+        const parsedDisb = JSON.parse(disbRaw);
+        if (Array.isArray(parsedDisb?.[work.id]) && parsedDisb[work.id].length > 0) {
+          localDisbursement = parsedDisb[work.id];
+        }
+      }
+    } catch {}
+
     let finalNotes = work.notes || null;
     if (cloudSnapshotPayload) {
-      finalNotes = embedWorkCloudSnapshots(work.notes, cloudSnapshotPayload);
+      finalNotes = embedWorkCloudSnapshots(work.notes, {
+        ...cloudSnapshotPayload,
+        customStages: cloudSnapshotPayload.customStages ?? localCustomStages,
+        macroPeriods: cloudSnapshotPayload.macroPeriods ?? localMacroPeriods,
+        disbursementSchedule: cloudSnapshotPayload.disbursementSchedule ?? localDisbursement,
+      });
     } else {
       // Preserva metadados existentes no localStorage para não sobrescrever em atualizações simples da obra
       try {
@@ -448,25 +499,33 @@ export async function saveWorkToSupabase(
         const localCompRaw = localStorage.getItem('gestao_obras_measurement_competency');
         const localHistRaw = localStorage.getItem('gestao_obras_custom_stage_history');
         const localUpdatedAt = localStorage.getItem('gestao_obras_stage_snapshots_updated_at') || undefined;
+        const workSnaps: Record<string, Record<string, number>> = {};
         if (localSnapsRaw) {
           const allSnaps = JSON.parse(localSnapsRaw);
-          const workSnaps: Record<string, Record<string, number>> = {};
           Object.keys(allSnaps).forEach(k => {
             if (k.startsWith(`${work.id}::`) && !k.endsWith('_migrated')) {
               workSnaps[k] = allSnaps[k];
             }
           });
-          const compMap = localCompRaw ? JSON.parse(localCompRaw) : {};
-          const allHist = localHistRaw ? JSON.parse(localHistRaw) : [];
-          const workHist = Array.isArray(allHist) ? allHist.filter((h: any) => h.work_id === work.id).slice(0, 40) : [];
-          if (Object.keys(workSnaps).length > 0) {
-            finalNotes = embedWorkCloudSnapshots(work.notes, {
-              activeCompetency: compMap[work.id] || '2026-10',
-              updatedAt: localUpdatedAt,
-              snapshots: workSnaps,
-              history: workHist,
-            });
-          }
+        }
+        const compMap = localCompRaw ? JSON.parse(localCompRaw) : {};
+        const allHist = localHistRaw ? JSON.parse(localHistRaw) : [];
+        const workHist = Array.isArray(allHist) ? allHist.filter((h: any) => h.work_id === work.id).slice(0, 40) : [];
+        if (
+          Object.keys(workSnaps).length > 0 ||
+          localCustomStages ||
+          localMacroPeriods ||
+          localDisbursement
+        ) {
+          finalNotes = embedWorkCloudSnapshots(work.notes, {
+            activeCompetency: compMap[work.id] || '2026-10',
+            updatedAt: localUpdatedAt,
+            snapshots: Object.keys(workSnaps).length > 0 ? workSnaps : undefined,
+            history: workHist,
+            customStages: localCustomStages,
+            macroPeriods: localMacroPeriods,
+            disbursementSchedule: localDisbursement,
+          });
         }
       } catch {}
     }
@@ -600,7 +659,7 @@ export async function saveBudgetAccountsToSupabase(
       unit_cost: Number(a.unit_cost || a.total_amount || 0),
       budgeted_amount: Number(a.total_amount || 0),
       physical_weight_percent: Number(a.physical_weight_percent || 0),
-      sws_erp_account: a.erp_account || 'CUSTO DE OBRA',
+      sws_erp_account: a.erp_account ?? '',
       cost_composition: a.expense_type || 'MATERIAL',
       original_row_number: a.original_row_number || idx + 1,
     }));
@@ -622,6 +681,37 @@ export async function saveBudgetAccountsToSupabase(
   } catch (err: any) {
     console.error('[SupabaseSync] Erro ao salvar orçamento no Supabase:', err);
     return { success: false, insertedCount: 0, error: err?.message || 'Erro desconhecido' };
+  }
+}
+
+/**
+ * Atualiza a Conta ERP (sws_erp_account) de uma conta orçamentária específica no Supabase
+ */
+export async function updateBudgetAccountErpInSupabase(
+  workId: string,
+  accountCode: string,
+  description: string,
+  erpAccountName: string,
+  originalRowNumber?: number,
+  expenseType?: string
+): Promise<void> {
+  if (!isSupabaseConfigured() || !supabase) return;
+  try {
+    const budgetVersionUuid = toSupabaseBudgetVersionUuid(workId);
+    let query = supabase
+      .from('budget_accounts')
+      .update({ sws_erp_account: erpAccountName || '' })
+      .eq('budget_version_id', budgetVersionUuid)
+      .eq('account_code', accountCode)
+      .eq('description', description);
+    if (originalRowNumber && originalRowNumber > 0) {
+      query = query.eq('original_row_number', originalRowNumber);
+    } else if (expenseType) {
+      query = query.eq('cost_composition', expenseType);
+    }
+    await query;
+  } catch (err) {
+    console.warn('[SupabaseSync] Aviso ao atualizar Conta ERP na conta orçamentária:', err);
   }
 }
 

@@ -849,10 +849,80 @@ export interface PcoImportProfile {
   updated_at?: string;
 }
 
+export interface SalaTecnicaSummary {
+  workName: string;
+  referenceMonthLabel: string;
+  referencePeriodKey: string;
+  baseBudgetDate?: string;
+  totalBudget: number;
+  vgvExpected?: number;
+  executedPercentAccumulated: number;
+  remainingPercent: number;
+  inccAccumulatedPercent: number;
+  inccFactor: number;
+  theoreticalDisbursement: number;
+  actualDisbursementAccumulated: number;
+  financialExcessValue: number;
+  financialExcessPercent: number;
+  monthPlannedPercent?: number;
+  monthExecutedPercent?: number;
+  monthPlannedValue?: number;
+  monthExecutedValue?: number;
+  totalPlannedDisbursementIncc: number;
+}
+
+export interface ImportedEapStage {
+  id: string;
+  parent_id: string | null;
+  code: string;
+  name: string;
+  order_index: number;
+  weight_percent: number;
+  progress_planned: number;
+  progress_percent: number;
+  planned_start: string;
+  planned_end: string;
+  budget_planned: number;
+  status: 'nao_iniciada' | 'em_andamento' | 'concluida';
+  notes?: string;
+}
+
+export interface MonthlyDisbursementPeriod {
+  period_key: string;
+  period_label: string;
+  planned_amount: number;
+}
+
+export interface UnlinkedBudgetStageItem {
+  code: string;
+  group: string;
+  description: string;
+  valor: number;
+}
+
+export interface DeParaCoverageSummary {
+  total_items: number;
+  linked_count: number;
+  unlinked_count: number;
+  unlinked_budget_total: number;
+  unlinked_items: UnlinkedBudgetStageItem[];
+}
+
 export interface PcoParsedData {
   workId?: string;
   fileName?: string;
   uploadedBy?: string;
+  format?: 'pco_6_sheets' | 'sala_tecnica_5_sheets';
+  detected_sheets?: {
+    name: string;
+    role: string;
+    count: number;
+    detail: string;
+  }[];
+  sala_tecnica_summary?: SalaTecnicaSummary;
+  de_para_coverage?: DeParaCoverageSummary;
+  eap_stages?: ImportedEapStage[];
+  disbursement_schedule?: MonthlyDisbursementPeriod[];
   work_metadata: {
     name: string;
     address: string;

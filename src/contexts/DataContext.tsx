@@ -27,6 +27,8 @@ import {
   PcoImportProfile,
   PcoParsedData,
   StageProgressHistory,
+  MonthlyPlannedPeriod,
+  MonthlyDisbursementPeriod,
 } from '../types';
 import {
   INITIAL_WORKS,
@@ -56,6 +58,7 @@ import {
   saveImportedEntriesToSupabase,
   saveWorkToSupabase,
   saveBudgetAccountsToSupabase,
+  updateBudgetAccountErpInSupabase,
   toSupabaseWorkUuid,
   toSupabaseBudgetVersionUuid,
 } from '../lib/supabase-sync';
@@ -94,6 +97,9 @@ interface DataContextType {
   getWorkMeasurementCompetency: (workId: string) => string;
   setWorkMeasurementCompetency: (workId: string, periodKey: string) => void;
   getStagesForCompetency: (workId: string, periodKey?: string) => Stage[];
+  macroPeriodsByWork: Record<string, MonthlyPlannedPeriod[]>;
+  getWorkMacroPeriods: (workId: string) => MonthlyPlannedPeriod[];
+  disbursementScheduleByWork: Record<string, MonthlyDisbursementPeriod[]>;
 
   // Works CRUD
   addWork: (work: Omit<Work, 'id' | 'created_at' | 'updated_at' | 'progress_percent'>) => Work;
@@ -137,6 +143,8 @@ interface DataContextType {
   addBudgetToErpMapping: (mapping: Omit<BudgetToErpMapping, 'id' | 'created_at'>) => void;
   updateBudgetToErpMapping: (id: string, updates: Partial<BudgetToErpMapping>) => void;
   deleteBudgetToErpMapping: (id: string) => void;
+  customBudgetDeParaDescMap: Record<string, string>;
+  linkBudgetAccountToErp: (workId: string, budgetAccountId: string, erpAccountName: string) => void;
 
   // De-para 2: Contas Detalhadas ERP -> Conta Totalizadora ERP
   addErpToBudgetTotalizerMapping: (mapping: Omit<ErpToBudgetTotalizerMapping, 'id' | 'created_at'>) => void;
@@ -409,8 +417,43 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return baseSnapshots;
   });
 
+  const [macroPeriodsByWork, setMacroPeriodsByWork] = useState<Record<string, MonthlyPlannedPeriod[]>>(() => {
+    try {
+      const saved = localStorage.getItem('gestao_obras_macro_periods_by_work');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {}
+    return {};
+  });
+
+  const [disbursementScheduleByWork, setDisbursementScheduleByWork] = useState<Record<string, MonthlyDisbursementPeriod[]>>(() => {
+    try {
+      const saved = localStorage.getItem('gestao_obras_disbursement_by_work');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {}
+    return {};
+  });
+
   const [stages, setStages] = useState<Stage[]>(() => {
-    const loaded = loadInitial('stages', INITIAL_STAGES);
+    let loaded = loadInitial('stages', INITIAL_STAGES);
+    try {
+      const customEapRaw = localStorage.getItem('gestao_obras_custom_eap_stages_by_work');
+      if (customEapRaw) {
+        const customByWork = JSON.parse(customEapRaw) as Record<string, Stage[]>;
+        if (customByWork && typeof customByWork === 'object') {
+          Object.entries(customByWork).forEach(([wId, wStages]) => {
+            if (Array.isArray(wStages) && wStages.length > 0) {
+              loaded = [...loaded.filter(s => s.work_id !== wId), ...wStages];
+            }
+          });
+        }
+      }
+    } catch {}
     return loaded.map(s => {
       const activeComp = measurementCompetencyByWork[s.work_id] || '2026-10';
       const snapMap = stageSnapshotsByCompetency[`${s.work_id}::${activeComp}`];
@@ -489,6 +532,16 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   });
   const [inccAdjustments, setInccAdjustments] = useState<BudgetIndexAdjustment[]>(() => loadInitial('incc_adjustments', []));
   const [customDeParaRules, setCustomDeParaRules] = useState<DeParaRule[]>(() => loadInitial('custom_depara_rules', []));
+  const [customBudgetDeParaDescMap, setCustomBudgetDeParaDescMap] = useState<Record<string, string>>(() => {
+    try {
+      const saved = localStorage.getItem('gestao_obras_custom_budget_depara_by_desc');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {}
+    return {};
+  });
 
   const buildStagesWithSnapshotMap = (
     workStagesList: Stage[],
@@ -567,6 +620,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const getWorkMeasurementCompetency = (workId: string): string => {
     return measurementCompetencyByWork[workId] || '2026-10';
+  };
+
+  const getWorkMacroPeriods = (workId: string): MonthlyPlannedPeriod[] => {
+    return macroPeriodsByWork[workId] || [];
   };
 
   const setWorkMeasurementCompetency = (workId: string, periodKey: string) => {
@@ -757,6 +814,41 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
               competencyChanged = true;
             }
 
+            // Hidrata EAP customizada importada da nuvem (ex: Unique 24 grupos + 203 subetapas)
+            if (Array.isArray(cloudData.customStages) && cloudData.customStages.length > 0) {
+              setStages(prev => {
+                const others = prev.filter(s => s.work_id !== wId);
+                return [...others, ...cloudData.customStages!];
+              });
+              try {
+                const existingCustom = JSON.parse(localStorage.getItem('gestao_obras_custom_eap_stages_by_work') || '{}');
+                existingCustom[wId] = cloudData.customStages;
+                localStorage.setItem('gestao_obras_custom_eap_stages_by_work', JSON.stringify(existingCustom));
+              } catch {}
+            }
+
+            // Hidrata Curva S Planejada Mensal (macroPeriods) importada da nuvem
+            if (Array.isArray(cloudData.macroPeriods) && cloudData.macroPeriods.length > 0) {
+              setMacroPeriodsByWork(prev => {
+                const next = { ...prev, [wId]: cloudData.macroPeriods! };
+                try {
+                  localStorage.setItem('gestao_obras_macro_periods_by_work', JSON.stringify(next));
+                } catch {}
+                return next;
+              });
+            }
+
+            // Hidrata Fluxo de Desembolso Previsto (INCC) importado da nuvem
+            if (Array.isArray(cloudData.disbursementSchedule) && cloudData.disbursementSchedule.length > 0) {
+              setDisbursementScheduleByWork(prev => {
+                const next = { ...prev, [wId]: cloudData.disbursementSchedule! };
+                try {
+                  localStorage.setItem('gestao_obras_disbursement_by_work', JSON.stringify(next));
+                } catch {}
+                return next;
+              });
+            }
+
             // Sempre mescla o histórico de medições da nuvem para que todos os navegadores/domínios exibam o histórico completo
             if (Array.isArray(cloudData.history) && cloudData.history.length > 0) {
               setStageProgressHistory(prev => {
@@ -909,6 +1001,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'gestao_obras_measurement_competency',
         'gestao_obras_stage_snapshots_by_competency',
         'gestao_obras_stage_snapshots_updated_at',
+        'gestao_obras_custom_eap_stages_by_work',
+        'gestao_obras_macro_periods_by_work',
+        'gestao_obras_disbursement_by_work',
+        'gestao_obras_custom_budget_depara_by_desc',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -1251,6 +1347,67 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     setStages(nextStages);
     recalculateWorkProgress(target.work_id, nextStages);
+
+    // Sincroniza automaticamente o % medido para TODAS as linhas correspondentes no Orçamento (Material e Salários - Obra)
+    const normSyncText = (txt?: string) =>
+      String(txt || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/^\d{1,2}\.\d{1,2}\s+/, '')
+        .toUpperCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const targetCodeNorm = String(target.code || '').trim().toUpperCase();
+    const targetNameNorm = normSyncText(target.name);
+    const parentStageForSync = target.parent_id ? nextStages.find((s) => s.id === target.parent_id) : target;
+    const parentGroupNorm = normSyncText(parentStageForSync?.name);
+    const childCodesNorm = !target.parent_id
+      ? new Set(
+          nextStages
+            .filter((s) => s.parent_id === target.id)
+            .map((s) => String(s.code || '').trim().toUpperCase())
+            .filter(Boolean)
+        )
+      : null;
+
+    setBudgetAccounts((prev) => {
+      let anyChanged = false;
+      const updated = prev.map((acc) => {
+        if (acc.work_id !== target.work_id) return acc;
+        const accCodeNorm = String(acc.code || acc.account_code || '').trim().toUpperCase();
+        const accDescNorm = normSyncText(acc.description);
+        const accGroupNorm = normSyncText(acc.group_etapa);
+
+        let isMatch = false;
+        if (target.parent_id) {
+          // Subetapa: casa por código compartilhado (ex.: 09.01 em Material + Salários) OU (Grupo + Descrição)
+          isMatch =
+            (Boolean(targetCodeNorm) && accCodeNorm === targetCodeNorm) ||
+            (Boolean(parentGroupNorm) && accGroupNorm === parentGroupNorm && accDescNorm === targetNameNorm);
+        } else {
+          // Macroetapa: casa todas as contas filhas (Material + Salários) pertencentes a este grupo
+          isMatch =
+            (Boolean(parentGroupNorm) && accGroupNorm === parentGroupNorm) ||
+            Boolean(childCodesNorm && childCodesNorm.has(accCodeNorm));
+        }
+
+        if (!isMatch) return acc;
+        anyChanged = true;
+        const nextAccStatus: BudgetAccount['status'] = isCompleted
+          ? 'concluida'
+          : validatedPercent > 0
+          ? 'em_andamento'
+          : 'aprovado';
+        return {
+          ...acc,
+          progress_actual: validatedPercent,
+          status: nextAccStatus,
+        };
+      });
+      return anyChanged ? updated : prev;
+    });
+
     setStageProgressHistory(prev => {
       const updatedHist = [...historyEntriesToRecord, ...prev];
       try {
@@ -1606,6 +1763,85 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const deleteBudgetToErpMapping = (id: string) => {
     setBudgetToErpMappings(prev => prev.filter(m => m.id !== id));
     addAuditLog('Excluir De-Para 1', 'budget_to_erp_mappings', id, 'Mapeamento De-Para 1 removido');
+  };
+
+  const linkBudgetAccountToErp = (workId: string, budgetAccountId: string, erpAccountName: string) => {
+    const cleanErp = (erpAccountName || '').trim();
+    const targetAccount = budgetAccounts.find((a) => a.id === budgetAccountId && a.work_id === workId);
+    if (!targetAccount) return;
+
+    const nowIso = new Date().toISOString();
+
+    // 1. Atualiza erp_account na conta orçamentária
+    setBudgetAccounts((prev) =>
+      prev.map((a) =>
+        a.id === budgetAccountId
+          ? { ...a, erp_account: cleanErp, updated_at: nowIso }
+          : a
+      )
+    );
+
+    // 2. Persiste regra customizada por descrição (para futuras importações reconhecerem automaticamente!)
+    if (cleanErp) {
+      const groupKey = targetAccount.group_etapa ? `${targetAccount.group_etapa}||${targetAccount.description}` : '';
+      setCustomBudgetDeParaDescMap((prev) => {
+        const next = {
+          ...prev,
+          [targetAccount.description]: cleanErp,
+          ...(groupKey ? { [groupKey]: cleanErp } : {}),
+        };
+        try {
+          localStorage.setItem('gestao_obras_custom_budget_depara_by_desc', JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    }
+
+    // 3. Sincroniza o 1º De-Para (budgetToErpMappings)
+    setBudgetToErpMappings((prev) => {
+      const filtered = prev.filter(
+        (m) => !(m.work_id === workId && (m.budget_account_id === budgetAccountId || m.budget_account_code === targetAccount.code))
+      );
+      if (!cleanErp) return filtered;
+      const newMapping: BudgetToErpMapping = {
+        id: `dp1-${workId}-${targetAccount.code}-${Date.now()}`,
+        work_id: workId,
+        budget_version_id: targetAccount.budget_version_id,
+        budget_account_id: targetAccount.id,
+        budget_account_code: targetAccount.code,
+        budget_account_description: targetAccount.description,
+        erp_account_code: cleanErp,
+        erp_account_description: cleanErp,
+        mapping_type: 'manual',
+        apportionment_percent: 100,
+        priority: 1,
+        is_active: true,
+        notes: 'Vinculado manualmente na tabela Orçamento',
+        created_by: user?.name || 'Engenharia / Custos',
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      return [...filtered, newMapping];
+    });
+
+    // 4. Persiste no Supabase Cloud (filtrando pela linha exata para não sobrescrever par Material/Salários)
+    updateBudgetAccountErpInSupabase(
+      workId,
+      targetAccount.code,
+      targetAccount.description,
+      cleanErp,
+      targetAccount.display_order || targetAccount.order_index,
+      targetAccount.expense_type
+    ).catch(console.warn);
+
+    addAuditLog(
+      'Vincular De-Para ERP',
+      'budget_accounts',
+      budgetAccountId,
+      cleanErp
+        ? `Subetapa ${targetAccount.code} (${targetAccount.description}) vinculada à Conta ERP "${cleanErp}".`
+        : `Vínculo ERP removido da subetapa ${targetAccount.code} (${targetAccount.description}).`
+    );
   };
 
   // De-para 2: Contas Detalhadas ERP -> Conta Totalizadora ERP
@@ -2155,55 +2391,88 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const importPcoWorkbook = async (parsed: PcoParsedData) => {
-    const targetWork = works.find((w) => w.id === parsed.workId) || works[0];
+    const workId = parsed.workId || works[0]?.id || 'work-1';
+    const targetWork = works.find((w) => w.id === workId) || works[0];
     const totalPlannedBudget = parsed.macro?.totalPlannedBudget || parsed.base_budget?.total_amount || 0;
-    const rawProgress = parsed.macro?.accumulatedExecutedProgress || 0;
-    const physicalPercent = rawProgress <= 1.0 ? Number((rawProgress * 100).toFixed(2)) : Number(rawProgress.toFixed(2));
+    const rawProgress = parsed.macro?.accumulatedExecutedProgress || parsed.work_metadata?.accumulated_progress || 0;
+    const physicalPercent = rawProgress <= 1.0 && rawProgress > 0 ? Number((rawProgress * 100).toFixed(2)) : Number(rawProgress.toFixed(2));
+    const nowIso = new Date().toISOString();
+    const refCompetency = parsed.work_metadata?.measurement_competence || getWorkMeasurementCompetency(workId);
+    const isSalaTecnica = parsed.format === 'sala_tecnica_5_sheets';
 
-    // 1. Atualizar obra correspondente com métricas físicas e financeiras
-    updateWork(parsed.workId, {
-      pco_physical_progress: physicalPercent > 0 ? physicalPercent : targetWork?.pco_physical_progress,
-      progress_percent: physicalPercent > 0 ? physicalPercent : targetWork?.progress_percent,
-      pco_budget_total: totalPlannedBudget > 0 ? totalPlannedBudget : targetWork?.pco_budget_total,
-      contract_value: totalPlannedBudget > 0 ? totalPlannedBudget : targetWork?.contract_value,
-      pco_real_spent: parsed.real?.totalSpent || targetWork?.pco_real_spent,
-      pco_last_imported_at: new Date().toISOString(),
-    });
+    // 1. Preparar etapas EAP (2 níveis para Sala Técnica ou 1 nível para PCO legado) e Curva S ANTES de salvar no Supabase
+    let generatedStagesForWork: Stage[] = [];
+    const importedMacroPeriods = parsed.macro_periods && parsed.macro_periods.length > 0 ? parsed.macro_periods : [];
+    const importedDisbursement = parsed.disbursement_schedule && parsed.disbursement_schedule.length > 0 ? parsed.disbursement_schedule : [];
 
-    // 2. Converter e salvar as contas orçamentárias (BASE ORÇAMENTO) para a obra selecionada
+    if (isSalaTecnica && Array.isArray(parsed.eap_stages) && parsed.eap_stages.length > 0) {
+      generatedStagesForWork = parsed.eap_stages.map((st) => ({
+        id: st.id,
+        work_id: workId,
+        parent_id: st.parent_id,
+        code: st.code,
+        name: st.name,
+        order_index: st.order_index,
+        responsible: targetWork?.engineer_name || 'Engenharia / Sala Técnica',
+        weight_percent: st.weight_percent,
+        progress_planned: st.progress_planned,
+        progress_percent: st.progress_percent,
+        planned_start: st.planned_start,
+        planned_end: st.planned_end,
+        actual_start: st.progress_percent > 0 ? st.planned_start : undefined,
+        actual_end: st.progress_percent >= 100 ? st.planned_end : undefined,
+        status: st.status,
+        budget_planned: st.budget_planned,
+        notes: st.notes,
+        created_at: nowIso,
+        updated_at: nowIso,
+      }));
+    }
+
+    // 2. Converter contas orçamentárias (BASE ORÇAMENTO) para a obra selecionada
     const baseItems = parsed.base_budget?.items || [];
+    let newAccounts: BudgetAccount[] = [];
     if (baseItems.length > 0) {
-      const versionId = `bv-${parsed.workId}-v1`;
+      const versionId = `bv-${workId}-v1`;
       const newVersion: BudgetVersion = {
         id: versionId,
-        work_id: parsed.workId,
+        work_id: workId,
         version_number: 1,
-        title: `Orçamento Base Oficial PCO - ${targetWork?.name || parsed.workId}`,
-        reason: `Importado de ${parsed.fileName || 'Planilha PCO (.xlsx)'}`,
+        title: isSalaTecnica
+          ? `Orçamento Base Sala Técnica (${parsed.sala_tecnica_summary?.referenceMonthLabel || refCompetency}) - ${targetWork?.name || workId}`
+          : `Orçamento Base Oficial PCO - ${targetWork?.name || workId}`,
+        reason: `Importado de ${parsed.fileName || 'Planilha (.xlsx)'}`,
         status: 'aprovada',
         is_current_approved: true,
         total_amount: totalPlannedBudget,
         user_name: user?.name || 'Engenharia / Custos',
-        created_at: new Date().toISOString(),
+        created_at: nowIso,
       };
 
       setBudgetVersions((prev) => {
-        const others = prev.filter((v) => v.work_id !== parsed.workId);
+        const others = prev.filter((v) => v.work_id !== workId);
         return [newVersion, ...others];
       });
 
-      const newAccounts: BudgetAccount[] = baseItems.map((it: any, idx: number) => {
+      newAccounts = baseItems.map((it: any, idx: number) => {
         const val = Number(it.valor || 0);
         const weight = totalPlannedBudget > 0 ? Number(((val / totalPlannedBudget) * 100).toFixed(4)) : 0;
         const groupName = String(it.grupo_orcamento || 'GERAL').trim();
         const isIndirect =
+          it.fg === 'INDIRETO' ||
           groupName.toUpperCase().includes('PRELIMINAR') ||
           groupName.toUpperCase().includes('ADMINISTRA') ||
           groupName.toUpperCase().includes('PROJETO') ||
-          groupName.toUpperCase().includes('EQUIPAMENTO');
+          groupName.toUpperCase().includes('EQUIPAMENTO') ||
+          groupName.toUpperCase().includes('DESPESAS GERAIS') ||
+          groupName.toUpperCase().includes('TAPUME');
+        const itemExecPct = it.executed_percent !== undefined ? Number(it.executed_percent) : physicalPercent;
+        const qty = Number(it.d || 1);
+        const unitCostVal = it.x !== undefined && it.x !== null ? Number(it.x) : qty > 0 ? Number((val / qty).toFixed(2)) : val;
+
         return {
-          id: `ba-${parsed.workId}-${idx + 1}`,
-          work_id: parsed.workId,
+          id: `ba-${workId}-${idx + 1}`,
+          work_id: workId,
           budget_version_id: versionId,
           version_id: versionId,
           code: it.code || `${String(idx + 1).padStart(2, '0')}.01`,
@@ -2214,30 +2483,248 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           cost_type: isIndirect ? 'indireto' : 'direto',
           display_order: idx + 1,
           order_index: idx + 1,
-          quantity: Number(it.d || 1),
+          quantity: qty,
           unit: String(it.c || 'VB'),
-          unit_cost: val,
-          unit_value: val,
+          unit_cost: unitCostVal,
+          unit_value: unitCostVal,
           total_amount: val,
           physical_weight_percent: weight,
-          progress_planned: physicalPercent,
-          progress_actual: physicalPercent,
-          erp_account: it.conta_sws || 'CUSTO DE OBRA',
+          planned_start: it.planned_start,
+          planned_end: it.planned_end,
+          progress_planned: itemExecPct,
+          progress_actual: itemExecPct,
+          erp_account: isSalaTecnica ? (it.conta_sws || '') : (it.conta_sws || 'CUSTO DE OBRA'),
           expense_type: it.fg || 'MATERIAL',
-          status: 'aprovado',
-          created_at: new Date().toISOString(),
+          status: itemExecPct >= 100 ? 'concluida' : itemExecPct > 0 ? 'em_andamento' : 'aprovado',
+          created_at: nowIso,
         };
       });
 
       setBudgetAccounts((prev) => {
-        const others = prev.filter((a) => a.work_id !== parsed.workId);
+        const others = prev.filter((a) => a.work_id !== workId);
         return [...others, ...newAccounts];
       });
 
-      // Persiste no Supabase em public.budget_versions e public.budget_accounts para a obra selecionada
-      if (targetWork) {
+      // Sincroniza o 1º De-Para (Orçamento -> Conta ERP) para os itens vinculados automaticamente
+      if (isSalaTecnica) {
+        const autoMappings: BudgetToErpMapping[] = newAccounts
+          .filter((a) => Boolean(a.erp_account && a.erp_account.trim() !== ''))
+          .map((a, idx) => ({
+            id: `dp1-auto-${workId}-${idx + 1}`,
+            work_id: workId,
+            budget_version_id: versionId,
+            budget_account_id: a.id,
+            budget_account_code: a.code,
+            budget_account_description: a.description,
+            erp_account_code: a.erp_account!,
+            erp_account_description: a.erp_account!,
+            mapping_type: 'direto',
+            apportionment_percent: 100,
+            priority: 1,
+            is_active: true,
+            notes: `Vinculado automaticamente pelo De-Para oficial na importação de ${parsed.fileName || 'Planilha'}`,
+            created_by: user?.name || 'Sistema (De-Para Oficial)',
+            created_at: nowIso,
+            updated_at: nowIso,
+          }));
+        setBudgetToErpMappings((prev) => [
+          ...prev.filter((m) => m.work_id !== workId),
+          ...autoMappings,
+        ]);
+      }
+
+      // Fallback de geração de etapas para obras não-Atrium no modelo PCO clássico
+      if (generatedStagesForWork.length === 0 && workId !== 'work-1') {
+        const indirectItems = parsed.indirects?.items || [];
+        const directItems = parsed.directs?.items || [];
+        const allPcoStages = [...indirectItems, ...directItems];
+
+        if (allPcoStages.length > 0) {
+          generatedStagesForWork = allPcoStages.map((st: any, idx: number) => {
+            const prog = Number(st.executed_accumulated || 0);
+            const progPercent = prog <= 1.0 && prog > 0 ? Number((prog * 100).toFixed(2)) : Number(prog.toFixed(2));
+            const wgt = Number(st.weight_percent || 0);
+            const wgtPercent = wgt <= 1.0 && wgt > 0 ? Number((wgt * 100).toFixed(2)) : Number(wgt.toFixed(2));
+            return {
+              id: `stage-${workId}-${idx + 1}`,
+              work_id: workId,
+              code: st.item_code || `${String(idx + 1).padStart(2, '0')}`,
+              name: st.activity || `Etapa ${idx + 1}`,
+              order_index: idx + 1,
+              responsible: targetWork?.engineer_name || 'Engenharia',
+              weight_percent: wgtPercent,
+              progress_planned: progPercent,
+              progress_percent: progPercent,
+              planned_start: parsed.work_metadata?.start_date || targetWork?.planned_start || '2025-02-01',
+              planned_end: parsed.work_metadata?.end_date || targetWork?.planned_end || '2028-02-01',
+              status: progPercent >= 100 ? 'concluida' : progPercent > 0 ? 'em_andamento' : 'nao_iniciada',
+              budget_planned: Number(st.cost_budget || 0),
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+          });
+        } else {
+          const groupMap = new Map<string, number>();
+          newAccounts.forEach((acc) => {
+            const g = acc.group_etapa || 'GERAL';
+            groupMap.set(g, (groupMap.get(g) || 0) + acc.total_amount);
+          });
+          generatedStagesForWork = Array.from(groupMap.entries()).map(([gName, gVal], idx) => {
+            const wgtPercent = totalPlannedBudget > 0 ? Number(((gVal / totalPlannedBudget) * 100).toFixed(2)) : 0;
+            return {
+              id: `stage-${workId}-${idx + 1}`,
+              work_id: workId,
+              code: `${String(idx + 1).padStart(2, '0')}.00`,
+              name: gName,
+              order_index: idx + 1,
+              responsible: targetWork?.engineer_name || 'Engenharia',
+              weight_percent: wgtPercent,
+              progress_planned: physicalPercent,
+              progress_percent: physicalPercent,
+              planned_start: targetWork?.planned_start || '2025-02-01',
+              planned_end: targetWork?.planned_end || '2028-02-01',
+              status: physicalPercent >= 100 ? 'concluida' : physicalPercent > 0 ? 'em_andamento' : 'nao_iniciada',
+              budget_planned: gVal,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+          });
+        }
+      }
+    }
+
+    // 3. Persistir EAP, Snapshots da Competência, Curva S e Desembolso em memória + localStorage ANTES do sync Supabase
+    let updatedWorkSnapshotsOnly: Record<string, Record<string, number>> = {};
+
+    if (generatedStagesForWork.length > 0) {
+      setStages((prev) => [...prev.filter((s) => s.work_id !== workId), ...generatedStagesForWork]);
+      try {
+        const existingCustom = JSON.parse(localStorage.getItem('gestao_obras_custom_eap_stages_by_work') || '{}');
+        existingCustom[workId] = generatedStagesForWork;
+        localStorage.setItem('gestao_obras_custom_eap_stages_by_work', JSON.stringify(existingCustom));
+      } catch {}
+
+      // Grava snapshot exato na competência de referência da planilha (ex: work-2::2026-09)
+      const refStageMap: Record<string, number> = {};
+      generatedStagesForWork.forEach((s) => {
+        refStageMap[s.id] = s.progress_percent || 0;
+      });
+
+      const nextWorkSnaps: Record<string, Record<string, number>> = {
+        [`${workId}::${refCompetency}`]: refStageMap,
+      };
+
+      // Se a planilha trouxer o mês anterior na Curva S (ex: Ago/26 = 51,00% antes de Set/26 = 53,96%), grava snapshot proporcional do mês anterior
+      const prevPeriodEntry = importedMacroPeriods.find(
+        (p) => p.period_key < refCompetency && p.actual_percent_accumulated !== undefined
+      );
+      if (prevPeriodEntry && prevPeriodEntry.actual_percent_accumulated !== undefined && physicalPercent > 0) {
+        const ratio = Math.max(0, Math.min(1, prevPeriodEntry.actual_percent_accumulated / physicalPercent));
+        const prevStageMap: Record<string, number> = {};
+        generatedStagesForWork.forEach((s) => {
+          const pct = s.progress_percent || 0;
+          prevStageMap[s.id] = Number(Math.min(100, pct * ratio).toFixed(2));
+        });
+        nextWorkSnaps[`${workId}::${prevPeriodEntry.period_key}`] = prevStageMap;
+      }
+
+      // Preserva snapshots futuros ou de outras competências já apontadas manualmente para esta obra (exceto se forem de IDs antigos)
+      const validIds = new Set(generatedStagesForWork.map((s) => s.id));
+      Object.entries(stageSnapshotsByCompetency).forEach(([k, v]) => {
+        if (k.startsWith(`${workId}::`) && !nextWorkSnaps[k]) {
+          const hasMatchingIds = Object.keys(v || {}).some((id) => validIds.has(id));
+          if (hasMatchingIds) {
+            nextWorkSnaps[k] = v;
+          }
+        }
+      });
+
+      updatedWorkSnapshotsOnly = nextWorkSnaps;
+
+      setStageSnapshotsByCompetency((prev) => {
+        const cleaned: Record<string, Record<string, number>> = {};
+        Object.entries(prev).forEach(([k, v]) => {
+          if (!k.startsWith(`${workId}::`)) cleaned[k] = v;
+        });
+        const merged = { ...cleaned, ...nextWorkSnaps };
+        try {
+          localStorage.setItem('gestao_obras_stage_snapshots_by_competency', JSON.stringify(merged));
+          localStorage.setItem('gestao_obras_stage_snapshots_updated_at', nowIso);
+        } catch {}
+        return merged;
+      });
+
+      setMeasurementCompetencyByWork((prev) => {
+        const next = { ...prev, [workId]: refCompetency };
+        try {
+          localStorage.setItem('gestao_obras_measurement_competency', JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    }
+
+    if (importedMacroPeriods.length > 0) {
+      setMacroPeriodsByWork((prev) => {
+        const next = { ...prev, [workId]: importedMacroPeriods };
+        try {
+          localStorage.setItem('gestao_obras_macro_periods_by_work', JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    }
+
+    if (importedDisbursement.length > 0) {
+      setDisbursementScheduleByWork((prev) => {
+        const next = { ...prev, [workId]: importedDisbursement };
+        try {
+          localStorage.setItem('gestao_obras_disbursement_by_work', JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    }
+
+    // 4. Atualizar obra correspondente com métricas físicas, financeiras e cronograma
+    // No modelo Sala Técnica, o realizado acumulado da planilha é desconsiderado (o realizado vem exclusivamente do Relatório Financeiro ERP)
+    const workUpdates: Partial<Work> = {
+      pco_physical_progress: physicalPercent > 0 ? physicalPercent : targetWork?.pco_physical_progress,
+      progress_percent: physicalPercent > 0 ? physicalPercent : targetWork?.progress_percent,
+      pco_budget_total: totalPlannedBudget > 0 ? totalPlannedBudget : targetWork?.pco_budget_total,
+      contract_value: totalPlannedBudget > 0 ? totalPlannedBudget : targetWork?.contract_value,
+      ...(!isSalaTecnica ? { pco_real_spent: parsed.real?.totalSpent || targetWork?.pco_real_spent } : {}),
+      pco_last_imported_at: nowIso,
+    };
+    if (isSalaTecnica && parsed.sala_tecnica_summary?.vgvExpected) {
+      workUpdates.vgv_total = parsed.sala_tecnica_summary.vgvExpected;
+    }
+    if (isSalaTecnica && parsed.work_metadata?.start_date) {
+      workUpdates.planned_start = parsed.work_metadata.start_date;
+    }
+    if (isSalaTecnica && parsed.work_metadata?.end_date) {
+      workUpdates.planned_end = parsed.work_metadata.end_date;
+    }
+
+    const mergedUpdatedWork: Work | undefined = targetWork
+      ? { ...targetWork, ...workUpdates, updated_at: nowIso }
+      : undefined;
+
+    setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, ...workUpdates, updated_at: nowIso } : w)));
+
+    // 5. Persistência completa no Supabase Cloud (public.works + public.budget_versions + public.budget_accounts)
+    if (mergedUpdatedWork) {
+      await saveWorkToSupabase(mergedUpdatedWork, {
+        activeCompetency: refCompetency,
+        updatedAt: nowIso,
+        snapshots: Object.keys(updatedWorkSnapshotsOnly).length > 0 ? updatedWorkSnapshotsOnly : undefined,
+        history: stageProgressHistory.filter((h) => h.work_id === workId).slice(0, 40),
+        customStages: generatedStagesForWork.length > 0 ? generatedStagesForWork : undefined,
+        macroPeriods: importedMacroPeriods.length > 0 ? importedMacroPeriods : undefined,
+        disbursementSchedule: importedDisbursement.length > 0 ? importedDisbursement : undefined,
+        salaTecnicaSummary: parsed.sala_tecnica_summary,
+      });
+
+      if (newAccounts.length > 0) {
         await saveBudgetAccountsToSupabase(
-          { ...targetWork, contract_value: totalPlannedBudget || targetWork.contract_value },
+          mergedUpdatedWork,
           newAccounts.map((a, i) => ({
             code: a.code,
             description: a.description,
@@ -2254,75 +2741,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }))
         );
       }
-
-      // Se a obra não for o Atrium (ou se tiver etapas de % INDIRETOS / % DIRETOS), atualiza também as etapas da obra
-      if (parsed.workId !== 'work-1') {
-        const indirectItems = parsed.indirects?.items || [];
-        const directItems = parsed.directs?.items || [];
-        const allPcoStages = [...indirectItems, ...directItems];
-
-        if (allPcoStages.length > 0) {
-          const generatedStages: Stage[] = allPcoStages.map((st: any, idx: number) => {
-            const prog = Number(st.executed_accumulated || 0);
-            const progPercent = prog <= 1.0 && prog > 0 ? Number((prog * 100).toFixed(2)) : Number(prog.toFixed(2));
-            const wgt = Number(st.weight_percent || 0);
-            const wgtPercent = wgt <= 1.0 && wgt > 0 ? Number((wgt * 100).toFixed(2)) : Number(wgt.toFixed(2));
-            return {
-              id: `stage-${parsed.workId}-${idx + 1}`,
-              work_id: parsed.workId,
-              code: st.item_code || `${String(idx + 1).padStart(2, '0')}`,
-              name: st.activity || `Etapa ${idx + 1}`,
-              order_index: idx + 1,
-              responsible: targetWork?.engineer_name || 'Engenharia',
-              weight_percent: wgtPercent,
-              progress_planned: progPercent,
-              progress_percent: progPercent,
-              planned_start: parsed.work_metadata?.start_date || targetWork?.planned_start || '2025-02-01',
-              planned_end: parsed.work_metadata?.end_date || targetWork?.planned_end || '2028-02-01',
-              status: progPercent >= 100 ? 'concluida' : progPercent > 0 ? 'em_andamento' : 'nao_iniciada',
-              budget_planned: Number(st.cost_budget || 0),
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            };
-          });
-          setStages((prev) => [...prev.filter((s) => s.work_id !== parsed.workId), ...generatedStages]);
-        } else {
-          // Agrupa pelos grupos de BASE ORÇAMENTO para gerar as macroetapas da obra automaticamente
-          const groupMap = new Map<string, number>();
-          newAccounts.forEach((acc) => {
-            const g = acc.group_etapa || 'GERAL';
-            groupMap.set(g, (groupMap.get(g) || 0) + acc.total_amount);
-          });
-          const generatedStages: Stage[] = Array.from(groupMap.entries()).map(([gName, gVal], idx) => {
-            const wgtPercent = totalPlannedBudget > 0 ? Number(((gVal / totalPlannedBudget) * 100).toFixed(2)) : 0;
-            return {
-              id: `stage-${parsed.workId}-${idx + 1}`,
-              work_id: parsed.workId,
-              code: `${String(idx + 1).padStart(2, '0')}.00`,
-              name: gName,
-              order_index: idx + 1,
-              responsible: targetWork?.engineer_name || 'Engenharia',
-              weight_percent: wgtPercent,
-              progress_planned: physicalPercent,
-              progress_percent: physicalPercent,
-              planned_start: targetWork?.planned_start || '2025-02-01',
-              planned_end: targetWork?.planned_end || '2028-02-01',
-              status: physicalPercent >= 100 ? 'concluida' : physicalPercent > 0 ? 'em_andamento' : 'nao_iniciada',
-              budget_planned: gVal,
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            };
-          });
-          if (generatedStages.length > 0) {
-            setStages((prev) => [...prev.filter((s) => s.work_id !== parsed.workId), ...generatedStages]);
-          }
-        }
-      }
     }
 
-    // 3. Se houver aba REAL na planilha e for outra obra, importar lançamentos e persistir no Supabase
+    // 6. Se houver aba REAL na planilha e for outra obra, importar lançamentos e persistir no Supabase
     const realEntries = parsed.real_entries?.entries || [];
-    if (realEntries.length > 0 && parsed.workId !== 'work-1') {
+    if (realEntries.length > 0 && workId !== 'work-1') {
       const importedCosts: IncurredCost[] = [];
       const importedRevs: Revenue[] = [];
       const dbRows: any[] = [];
@@ -2344,13 +2767,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           amount: val,
           nature_classification: entry.natureza === 'receita' ? 'receita' : 'custo_obra',
           adjusted_consolidated_account: adjusted,
-          external_entry_id: `pco_${parsed.workId}_${idx + 1}`,
+          external_entry_id: `pco_${workId}_${idx + 1}`,
         });
 
         if (entry.natureza === 'receita') {
           importedRevs.push({
-            id: `rev-${parsed.workId}-${idx + 1}`,
-            work_id: parsed.workId,
+            id: `rev-${workId}-${idx + 1}`,
+            work_id: workId,
             external_id: doc,
             date: dt,
             document_number: doc,
@@ -2359,16 +2782,16 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             recognized_value: val,
             received_value: val,
             status: 'recebido',
-            created_at: new Date().toISOString(),
+            created_at: nowIso,
           });
         } else {
           importedCosts.push({
-            id: `cost-${parsed.workId}-${idx + 1}`,
-            work_id: parsed.workId,
+            id: `cost-${workId}-${idx + 1}`,
+            work_id: workId,
             external_id: doc,
             date: dt,
             document_number: doc,
-            cost_center: `CC-${parsed.workId.toUpperCase()}`,
+            cost_center: `CC-${workId.toUpperCase()}`,
             category: 'material',
             supplier_name: entry.nm_frn || 'Fornecedor ERP',
             description: entry.de_lnc_cst || 'Lançamento ERP',
@@ -2378,48 +2801,52 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             net_value: val,
             payment_status: 'pago',
             erp_account_code: accName,
-            created_at: new Date().toISOString(),
+            created_at: nowIso,
           });
         }
       });
 
       if (importedCosts.length > 0) {
-        setIncurredCosts((prev) => [...prev.filter((c) => c.work_id !== parsed.workId), ...importedCosts]);
+        setIncurredCosts((prev) => [...prev.filter((c) => c.work_id !== workId), ...importedCosts]);
       }
       if (importedRevs.length > 0) {
-        setRevenues((prev) => [...prev.filter((r) => r.work_id !== parsed.workId), ...importedRevs]);
+        setRevenues((prev) => [...prev.filter((r) => r.work_id !== workId), ...importedRevs]);
       }
       if (dbRows.length > 0) {
-        await saveImportedEntriesToSupabase(dbRows, `batch-pco-${parsed.workId}-${Date.now()}`, parsed.workId);
+        await saveImportedEntriesToSupabase(dbRows, `batch-pco-${workId}-${Date.now()}`, workId);
       }
     }
 
-    // 4. Atualizar ou criar perfil de importação PCO
-    const existingIndex = pcoImportProfiles.findIndex((p) => p.work_id === parsed.workId);
+    // 7. Atualizar ou criar perfil de importação PCO
+    const existingIndex = pcoImportProfiles.findIndex((p) => p.work_id === workId);
     const updatedProfile: PcoImportProfile = {
       id: existingIndex >= 0 ? pcoImportProfiles[existingIndex].id : `pco-profile-${Date.now()}`,
-      work_id: parsed.workId,
-      sheet_names: {
-        macro: 'PLANEJAMENTO MACRO',
-        indirects: '% INDIRETOS',
-        directs: '% DIRETOS',
-        budget: 'BASE ORÇAMENTO',
-        real: 'REAL',
-        de_para: 'de-para',
-      },
-      header_rows: {
-        macro: 1,
-        indirects: 5,
-        directs: 5,
-        budget: 1,
-        real: 1,
-        de_para: 1,
-      },
+      work_id: workId,
+      sheet_names: isSalaTecnica
+        ? {
+            macro: '02_PLANEJAMENTO %',
+            indirects: '01_BASE ORÇAMENTO',
+            directs: '01_BASE ORÇAMENTO',
+            budget: '01_BASE ORÇAMENTO',
+            real: '03_DESEMBOLSO',
+            de_para: '00_RESUMO GERENCIAL',
+          }
+        : {
+            macro: 'PLANEJAMENTO MACRO',
+            indirects: '% INDIRETOS',
+            directs: '% DIRETOS',
+            budget: 'BASE ORÇAMENTO',
+            real: 'REAL',
+            de_para: 'de-para',
+          },
+      header_rows: isSalaTecnica
+        ? { macro: 2, indirects: 2, directs: 2, budget: 2, real: 3, de_para: 1 }
+        : { macro: 1, indirects: 5, directs: 5, budget: 1, real: 1, de_para: 1 },
       last_file_name: parsed.fileName,
-      last_imported_at: new Date().toISOString(),
+      last_imported_at: nowIso,
       is_active: true,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      created_at: nowIso,
+      updated_at: nowIso,
     };
 
     const newProfiles = existingIndex >= 0
@@ -2430,10 +2857,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     localStorage.setItem(`gestao_obras_${SCHEMA_VERSION}_pco_profiles`, JSON.stringify(newProfiles));
 
     addAuditLog(
-      'Importação PCO',
+      isSalaTecnica ? 'Importação Planejamento Sala Técnica' : 'Importação PCO',
       'pco_imports',
-      parsed.workId,
-      `Planilha PCO "${parsed.fileName}" importada com sucesso para ${targetWork?.name || parsed.workId}: Orçado ${formatBRL(totalPlannedBudget)}`
+      workId,
+      `Planilha "${parsed.fileName}" importada com sucesso para ${targetWork?.name || workId}: Orçado ${formatBRL(totalPlannedBudget)}, Avanço ${physicalPercent.toFixed(2)}%, ${generatedStagesForWork.length} etapas EAP e ${importedMacroPeriods.length} meses na Curva S.`
     );
   };
 
@@ -2516,6 +2943,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         getWorkMeasurementCompetency,
         setWorkMeasurementCompetency,
         getStagesForCompetency,
+        macroPeriodsByWork,
+        getWorkMacroPeriods,
+        disbursementScheduleByWork,
         pcoImportProfiles,
         importPcoWorkbook,
         addWork,
@@ -2540,6 +2970,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         addBudgetToErpMapping,
         updateBudgetToErpMapping,
         deleteBudgetToErpMapping,
+        customBudgetDeParaDescMap,
+        linkBudgetAccountToErp,
         addErpToBudgetTotalizerMapping,
         updateErpToBudgetTotalizerMapping,
         deleteErpToBudgetTotalizerMapping,
