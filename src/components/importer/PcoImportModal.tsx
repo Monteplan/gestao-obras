@@ -46,6 +46,7 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
   const [step, setStep] = useState<WizardStep>(1);
   const [showUnlinkedList, setShowUnlinkedList] = useState(true);
   const [selectedWorkId, setSelectedWorkId] = useState<string>(targetWork?.id || works[0]?.id || 'work-1');
+  const [confirmMismatchOverride, setConfirmMismatchOverride] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -59,6 +60,7 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
     if (isOpen && targetWork?.id) {
       setSelectedWorkId(targetWork.id);
       setStep(1);
+      setConfirmMismatchOverride(false);
     }
   }, [isOpen, targetWork?.id]);
 
@@ -66,11 +68,85 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
 
   const currentWork = works.find((w) => w.id === selectedWorkId) || targetWork || works[0];
 
+  // Helper de segurança: detecta se a planilha pertence a outra obra cadastrada para evitar sobrescrita acidental
+  const extractWorkKeywords = (txt?: string): string[] => {
+    const stopWords = new Set([
+      'obra', 'obras', 'residencial', 'residence', 'select', 'empreendimento',
+      'edificio', 'condominio', 'torre', 'planejamento', 'fisico', 'financeiro',
+      'orcamento', 'pco', 'import', 'sala', 'tecnica', 'monteplan', 'de', 'da', 'do', 'dos', 'das',
+    ]);
+    return String(txt || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t.length >= 4 && !stopWords.has(t));
+  };
+
+  const findMatchingWorkByText = (text?: string): Work | null => {
+    const sourceTokens = extractWorkKeywords(text);
+    if (sourceTokens.length === 0) return null;
+    for (const w of works) {
+      const workTokens = extractWorkKeywords(w.name);
+      if (workTokens.length > 0 && workTokens.some((wt) => sourceTokens.includes(wt))) {
+        return w;
+      }
+    }
+    return null;
+  };
+
+  const detectedSpreadsheetWorkName =
+    parsedData?.sala_tecnica_summary?.workName ||
+    parsedData?.work_metadata?.name ||
+    file?.name ||
+    '';
+  const suggestedMatchingWork = parsedData
+    ? findMatchingWorkByText(`${detectedSpreadsheetWorkName} ${file?.name || ''}`)
+    : findMatchingWorkByText(file?.name);
+  const hasWorkMismatch = Boolean(
+    suggestedMatchingWork &&
+    currentWork &&
+    suggestedMatchingWork.id !== currentWork.id
+  );
+
+  const handleSwitchToSuggestedWork = async (newWorkId: string) => {
+    setSelectedWorkId(newWorkId);
+    setConfirmMismatchOverride(false);
+    if (file && parsedData) {
+      setLoading(true);
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const reparsed = await parsePcoWorkbook(arrayBuffer, newWorkId, {
+          fileName: file.name,
+          uploadedBy: 'Engenharia / Planejamento',
+          existingBudgetToErpMappings: budgetToErpMappings,
+          customDeParaDescMap: customBudgetDeParaDescMap,
+        });
+        setParsedData(reparsed);
+        setValidationResult(validatePcoParsedData(reparsed));
+      } catch (err: any) {
+        setErrorMsg(`Falha ao reprocessar para a obra selecionada: ${err.message || err}`);
+      } finally {
+        setLoading(false);
+      }
+    }
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files?.[0];
     if (selected) {
       setFile(selected);
       setErrorMsg(null);
+      setConfirmMismatchOverride(false);
+      // Se o modal foi aberto sem obra fixa e o nome do arquivo corresponde claramente a uma obra, seleciona-a automaticamente
+      if (!targetWork?.id) {
+        const autoMatch = findMatchingWorkByText(selected.name);
+        if (autoMatch) {
+          setSelectedWorkId(autoMatch.id);
+        }
+      }
     }
   };
 
@@ -236,6 +312,54 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
               <div>
                 <strong className="block font-semibold">Atenção no processamento:</strong>
                 <span>{errorMsg}</span>
+              </div>
+            </div>
+          )}
+
+          {/* Trava de Segurança: Alerta de Divergência entre Obra da Planilha e Obra de Destino */}
+          {hasWorkMismatch && suggestedMatchingWork && step >= 1 && step <= 4 && (
+            <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/50 border-2 border-red-400 dark:border-red-800 text-red-900 dark:text-red-200 text-xs space-y-2.5 shadow-sm">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  <strong className="block text-sm font-bold text-red-800 dark:text-red-300">
+                    Atenção — Divergência de Obra Detectada!
+                  </strong>
+                  <p className="mt-0.5 leading-relaxed">
+                    A planilha selecionada identifica o empreendimento{' '}
+                    <strong>&quot;{detectedSpreadsheetWorkName}&quot;</strong> (compatível com{' '}
+                    <strong>
+                      {suggestedMatchingWork.name} ({suggestedMatchingWork.code})
+                    </strong>
+                    ), mas a obra de destino selecionada é{' '}
+                    <strong>
+                      {currentWork?.name} ({currentWork?.code})
+                    </strong>
+                    . Importar na obra errada sobrescreveria o orçamento e a EAP de{' '}
+                    <strong>{currentWork?.name}</strong>.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleSwitchToSuggestedWork(suggestedMatchingWork.id)}
+                  className="px-3.5 py-2 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white shadow-sm transition-colors"
+                >
+                  Trocar destino para {suggestedMatchingWork.name} ({suggestedMatchingWork.code})
+                </button>
+                {step === 4 && (
+                  <label className="inline-flex items-center gap-2 text-[11px] font-medium cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={confirmMismatchOverride}
+                      onChange={(e) => setConfirmMismatchOverride(e.target.checked)}
+                      className="rounded border-red-400 text-red-600 focus:ring-red-500"
+                    />
+                    <span>Confirmo que quero sobrescrever {currentWork?.name} mesmo assim</span>
+                  </label>
+                )}
               </div>
             </div>
           )}
@@ -717,7 +841,7 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
               <button
                 type="button"
                 onClick={handleConfirmImport}
-                disabled={loading}
+                disabled={loading || (hasWorkMismatch && !confirmMismatchOverride)}
                 className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white flex items-center gap-1.5 transition-colors shadow-sm"
               >
                 Confirmar e Integrar Obra <ArrowRight className="w-3.5 h-3.5" />

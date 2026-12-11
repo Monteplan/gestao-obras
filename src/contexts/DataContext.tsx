@@ -63,6 +63,7 @@ import {
   toSupabaseBudgetVersionUuid,
 } from '../lib/supabase-sync';
 import { DeParaRule } from '../lib/atrium-real-data';
+import { ATRIUM_BASE_ORCAMENTO_ITEMS } from '../lib/atrium-base-orcamento';
 
 interface DataContextType {
   // Supabase Cloud Sync Status
@@ -691,6 +692,202 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const result = await fetchAllFromSupabase();
       if (result) {
+        // Autocorreção de integridade: detecta se o Atrium Select (OBR-001) foi sobrescrito acidentalmente com os dados do Unique (R$ 17.795.015,56 / stage-work-1-g1)
+        const w1RemoteCheck = result.works.find(w => w.id === 'work-1' || w.code === 'OBR-001');
+        const w1CloudCheck = result.cloudSnapshotsByWork?.['work-1'];
+        const isAtriumOverwrittenByUnique = Boolean(
+          w1RemoteCheck &&
+          (
+            (Math.abs(Number(w1RemoteCheck.contract_value || 0) - 17795015.56) < 100 &&
+              Math.abs(Number(w1RemoteCheck.vgv_total || 0) - 31098194.2) < 1000) ||
+            Boolean(w1CloudCheck?.customStages?.some((s) => s.id === 'stage-work-1-g1'))
+          )
+        );
+
+        let restoredAtriumWorkObj: Work | null = null;
+        let restoredAtriumCloudPayload: {
+          activeCompetency: string;
+          updatedAt: string;
+          snapshots: Record<string, Record<string, number>>;
+          customStages: Stage[];
+          macroPeriods: MonthlyPlannedPeriod[];
+        } | null = null;
+        let restoredAtriumAccountsForDb: Array<{
+          code: string;
+          description: string;
+          group_etapa: string;
+          cost_type: 'direto' | 'indireto';
+          unit: string;
+          quantity: number;
+          unit_cost: number;
+          total_amount: number;
+          physical_weight_percent: number;
+          erp_account?: string;
+          expense_type?: string;
+          original_row_number?: number;
+        }> = [];
+
+        if (isAtriumOverwrittenByUnique && w1RemoteCheck) {
+          const w1Seed = INITIAL_WORKS.find(w => w.id === 'work-1') || w1RemoteCheck;
+          const w1InitStages = INITIAL_STAGES.filter(s => s.work_id === 'work-1');
+          const septAtriumMap: Record<string, number> = {};
+          w1InitStages.forEach(s => { septAtriumMap[s.id] = s.progress_percent || 0; });
+          const octAtriumMap = buildAtriumOct2026Snapshot(w1InitStages);
+          const restoredAtriumStages = buildStagesWithSnapshotMap(w1InitStages, octAtriumMap);
+          const restoredWeightedPct = calculateWeightedProgress(restoredAtriumStages);
+          const healNowIso = new Date().toISOString();
+
+          const atriumOfficialMacroPeriods: MonthlyPlannedPeriod[] = [
+            { period_key: '2026-09', period_label: 'Set/26', planned_percent_month: 2.37, planned_percent_accumulated: 48.59, actual_percent_accumulated: 46.22 },
+            { period_key: '2026-10', period_label: 'Out/26', planned_percent_month: 2.69, planned_percent_accumulated: 51.28, actual_percent_accumulated: restoredWeightedPct },
+            { period_key: '2026-11', period_label: 'Nov/26', planned_percent_month: 2.91, planned_percent_accumulated: 54.19 },
+            { period_key: '2026-12', period_label: 'Dez/26', planned_percent_month: 2.75, planned_percent_accumulated: 56.94 },
+            { period_key: '2027-01', period_label: 'Jan/27', planned_percent_month: 2.66, planned_percent_accumulated: 59.60 },
+            { period_key: '2027-02', period_label: 'Fev/27', planned_percent_month: 2.56, planned_percent_accumulated: 62.16 },
+            { period_key: '2027-03', period_label: 'Mar/27', planned_percent_month: 2.91, planned_percent_accumulated: 65.06 },
+            { period_key: '2027-04', period_label: 'Abr/27', planned_percent_month: 2.97, planned_percent_accumulated: 68.03 },
+            { period_key: '2027-05', period_label: 'Mai/27', planned_percent_month: 3.34, planned_percent_accumulated: 71.37 },
+            { period_key: '2027-06', period_label: 'Jun/27', planned_percent_month: 3.89, planned_percent_accumulated: 75.26 },
+            { period_key: '2027-07', period_label: 'Jul/27', planned_percent_month: 3.96, planned_percent_accumulated: 79.22 },
+            { period_key: '2027-08', period_label: 'Ago/27', planned_percent_month: 3.98, planned_percent_accumulated: 83.20 },
+            { period_key: '2027-09', period_label: 'Set/27', planned_percent_month: 4.26, planned_percent_accumulated: 87.47 },
+            { period_key: '2027-10', period_label: 'Out/27', planned_percent_month: 3.85, planned_percent_accumulated: 91.32 },
+            { period_key: '2027-11', period_label: 'Nov/27', planned_percent_month: 2.89, planned_percent_accumulated: 94.21 },
+            { period_key: '2027-12', period_label: 'Dez/27', planned_percent_month: 3.03, planned_percent_accumulated: 97.25 },
+            { period_key: '2028-01', period_label: 'Jan/28', planned_percent_month: 1.59, planned_percent_accumulated: 98.84 },
+            { period_key: '2028-02', period_label: 'Fev/28', planned_percent_month: 1.16, planned_percent_accumulated: 100.00 },
+          ];
+
+          restoredAtriumWorkObj = {
+            ...w1RemoteCheck,
+            ...w1Seed,
+            id: 'work-1',
+            code: 'OBR-001',
+            name: 'Atrium Select',
+            contract_value: 25705359.47,
+            vgv_total: 55206000,
+            progress_percent: restoredWeightedPct,
+            pco_physical_progress: restoredWeightedPct,
+            pco_budget_total: 25705359.47,
+            planned_start: '2025-02-01',
+            planned_end: '2028-02-28',
+            actual_start: '2025-02-15',
+            notes: 'Empreendimento Atrium Select com 80 unidades, PCO e ERP integrados da planilha oficial de SET/26',
+            updated_at: healNowIso,
+          };
+
+          restoredAtriumCloudPayload = {
+            activeCompetency: '2026-10',
+            updatedAt: healNowIso,
+            snapshots: {
+              'work-1::2026-09': septAtriumMap,
+              'work-1::2026-10': octAtriumMap,
+            },
+            customStages: restoredAtriumStages,
+            macroPeriods: atriumOfficialMacroPeriods,
+          };
+
+          const isIndirectAtriumGroup = (g: string) => {
+            const u = String(g || '').toUpperCase();
+            return (
+              u.includes('PRELIMINAR') ||
+              u.includes('ADMINISTRA') ||
+              u.includes('PROJETO') ||
+              u.includes('EQUIPAMENTO') ||
+              u.includes('DESPESAS GERAIS') ||
+              u.includes('TAPUME') ||
+              u.includes('INSTALAÇÕES DE OBRA') ||
+              u.includes('INSTALACOES DE OBRA')
+            );
+          };
+
+          const atriumTotalBudget = 25705359.47;
+          const atriumVerUuid = toSupabaseBudgetVersionUuid('work-1');
+          const restoredW1BudgetAccounts: BudgetAccount[] = ATRIUM_BASE_ORCAMENTO_ITEMS.map((it, idx) => {
+            const val = Number(it.budgetAmount || 0);
+            const qty = Number(it.quantity || 1);
+            const unitCost = qty > 0 ? Number((val / qty).toFixed(2)) : val;
+            const weight = atriumTotalBudget > 0 ? Number(((val / atriumTotalBudget) * 100).toFixed(4)) : 0;
+            const costType: 'direto' | 'indireto' = isIndirectAtriumGroup(it.stageGroup) ? 'indireto' : 'direto';
+            restoredAtriumAccountsForDb.push({
+              code: it.code || `${String(idx + 1).padStart(2, '0')}.01`,
+              description: it.substageName,
+              group_etapa: it.stageGroup || 'ORÇAMENTO GERAL',
+              cost_type: costType,
+              unit: it.unit || 'VB',
+              quantity: qty,
+              unit_cost: unitCost,
+              total_amount: val,
+              physical_weight_percent: weight,
+              erp_account: it.erpAccount || '',
+              expense_type: it.expenseType || 'MATERIAL',
+              original_row_number: idx + 1,
+            });
+            return {
+              id: `ba-work-1-official-${idx + 1}`,
+              work_id: 'work-1',
+              budget_version_id: atriumVerUuid,
+              version_id: atriumVerUuid,
+              code: it.code || `${String(idx + 1).padStart(2, '0')}.01`,
+              account_code: it.code || `${String(idx + 1).padStart(2, '0')}.01`,
+              description: it.substageName,
+              group_etapa: it.stageGroup || 'ORÇAMENTO GERAL',
+              account_type: 'atividade',
+              cost_type: costType,
+              display_order: idx + 1,
+              order_index: idx + 1,
+              quantity: qty,
+              unit: it.unit || 'VB',
+              unit_cost: unitCost,
+              unit_value: unitCost,
+              total_amount: val,
+              physical_weight_percent: weight,
+              progress_planned: 51.28,
+              progress_actual: Number(it.measuredPercent ?? 0),
+              erp_account: it.erpAccount || '',
+              expense_type: it.expenseType || 'MATERIAL',
+              status: 'aprovado',
+              created_at: healNowIso,
+            };
+          });
+
+          // Substitui em memória os dados corrompidos de work-1 pelos oficiais do Atrium (mantendo work-2 / Unique intacto!)
+          result.works = result.works.map(w => (w.id === 'work-1' || w.code === 'OBR-001') ? restoredAtriumWorkObj! : w);
+          result.budgetAccounts = [
+            ...result.budgetAccounts.filter(b => b.work_id !== 'work-1'),
+            ...restoredW1BudgetAccounts,
+          ];
+          result.cloudSnapshotsByWork['work-1'] = {
+            ...restoredAtriumCloudPayload,
+            history: w1CloudCheck?.history,
+          };
+
+          // Limpa cache local corrompido do Atrium (preservando 100% o cache do Unique / work-2)
+          try {
+            const compRaw = JSON.parse(localStorage.getItem('gestao_obras_measurement_competency') || '{}');
+            compRaw['work-1'] = '2026-10';
+            localStorage.setItem('gestao_obras_measurement_competency', JSON.stringify(compRaw));
+
+            const eapRaw = JSON.parse(localStorage.getItem('gestao_obras_custom_eap_stages_by_work') || '{}');
+            eapRaw['work-1'] = restoredAtriumStages;
+            localStorage.setItem('gestao_obras_custom_eap_stages_by_work', JSON.stringify(eapRaw));
+
+            const mpRaw = JSON.parse(localStorage.getItem('gestao_obras_macro_periods_by_work') || '{}');
+            mpRaw['work-1'] = atriumOfficialMacroPeriods;
+            localStorage.setItem('gestao_obras_macro_periods_by_work', JSON.stringify(mpRaw));
+
+            const disbRaw = JSON.parse(localStorage.getItem('gestao_obras_disbursement_by_work') || '{}');
+            delete disbRaw['work-1'];
+            localStorage.setItem('gestao_obras_disbursement_by_work', JSON.stringify(disbRaw));
+          } catch {}
+          setDisbursementScheduleByWork(prev => {
+            const next = { ...prev };
+            delete next['work-1'];
+            return next;
+          });
+          setMeasurementCompetencyByWork(prev => ({ ...prev, 'work-1': '2026-10' }));
+        }
+
         if (result.works.length > 0) {
           setWorks(prev => {
             const dbWorksById = new Map(result.works.map(w => [w.id, w]));
@@ -969,6 +1166,27 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ).catch(console.warn);
           }
         } catch {}
+        // Persiste a restauração oficial do Atrium Select (OBR-001) no Supabase assim que houver sessão autenticada
+        if (isAtriumOverwrittenByUnique && restoredAtriumWorkObj && restoredAtriumCloudPayload) {
+          (async () => {
+            try {
+              const { data: sessionData } = (supabase && (await supabase.auth.getSession())) || { data: null };
+              if (!sessionData?.session) {
+                console.log('[SupabaseSync] Aguardando sessão autenticada para persistir restauração oficial do Atrium no Supabase.');
+                return;
+              }
+              await saveWorkToSupabase(restoredAtriumWorkObj!, {
+                ...restoredAtriumCloudPayload!,
+                history: w1CloudCheck?.history,
+              });
+              await saveBudgetAccountsToSupabase(restoredAtriumWorkObj!, restoredAtriumAccountsForDb);
+              console.log('[SupabaseSync] Restauração oficial do Atrium Select (OBR-001) concluída e gravada no Supabase.');
+            } catch (healErr) {
+              console.warn('[SupabaseSync] Aviso ao gravar restauração oficial do Atrium no Supabase:', healErr);
+            }
+          })();
+        }
+
         setSupabaseSyncStatus('synced');
         setLastSyncedAt(result.meta.syncedAt);
       } else {
