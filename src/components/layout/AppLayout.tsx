@@ -18,12 +18,13 @@ import { IntegratedProgressView } from '../integrated/IntegratedProgressView';
 import { CommercialPage } from '../commercial/CommercialPage';
 import { MobileBottomNav } from './MobileBottomNav';
 import { useDevice } from '../../contexts/DeviceContext';
+import { useData } from '../../contexts/DataContext';
 
 export const AppLayout: React.FC = () => {
   const { isMobileView, setSidebarOpenMobile } = useDevice();
+  const { activeWorkId, setActiveWorkId } = useData();
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
-  const [selectedWorkId, setSelectedWorkId] = useState<string | null>(null);
 
   // Mapeamento de Títulos e Breadcrumbs
   const tabTitles: Record<string, { title: string; breadcrumb: string }> = {
@@ -46,12 +47,11 @@ export const AppLayout: React.FC = () => {
   };
 
   const handleSelectWork = (workId: string) => {
-    setSelectedWorkId(workId);
+    setActiveWorkId(workId);
     setCurrentTab('work_detail');
   };
 
   const handleBackToList = () => {
-    setSelectedWorkId(null);
     setCurrentTab('works');
   };
 
@@ -63,7 +63,6 @@ export const AppLayout: React.FC = () => {
       <Sidebar
         currentTab={currentTab === 'work_detail' ? 'works' : currentTab}
         onSelectTab={(tab) => {
-          setSelectedWorkId(null);
           setCurrentTab(tab);
         }}
         collapsed={sidebarCollapsed}
@@ -82,16 +81,16 @@ export const AppLayout: React.FC = () => {
           <div className="max-w-7xl mx-auto">
             {currentTab === 'dashboard' && <OverviewDashboard onSelectWork={handleSelectWork} />}
             {currentTab === 'works' && <WorksListPage onSelectWork={handleSelectWork} />}
-            {currentTab === 'work_detail' && selectedWorkId && (
-              <WorkDetailPage workId={selectedWorkId} onBack={handleBackToList} />
+            {currentTab === 'work_detail' && activeWorkId && (
+              <WorkDetailPage workId={activeWorkId} onBack={handleBackToList} />
             )}
-            {currentTab === 'physical' && <PhysicalProgressManager defaultWorkId={selectedWorkId || undefined} />}
-            {currentTab === 'financial' && <FinancialProgressManager defaultWorkId={selectedWorkId || undefined} />}
-            {currentTab === 'integrated' && <IntegratedProgressView defaultWorkId={selectedWorkId || undefined} />}
+            {currentTab === 'physical' && <PhysicalProgressManager defaultWorkId={activeWorkId} />}
+            {currentTab === 'financial' && <FinancialProgressManager defaultWorkId={activeWorkId} />}
+            {currentTab === 'integrated' && <IntegratedProgressView defaultWorkId={activeWorkId} />}
             {currentTab === 'depara' && <DeParaManager />}
-            {currentTab === 'stages' && <StagesManager selectedWorkId={selectedWorkId || undefined} />}
+            {currentTab === 'stages' && <StagesManager selectedWorkId={activeWorkId} />}
             {(currentTab === 'budget' || currentTab === 'costs') && (
-              <BudgetManager selectedWorkId={selectedWorkId || undefined} />
+              <BudgetManager selectedWorkId={activeWorkId} />
             )}
             {currentTab === 'commercial' && <CommercialPage />}
             {currentTab === 'purchasing' && <PurchasingPipeline />}
@@ -106,7 +105,6 @@ export const AppLayout: React.FC = () => {
         <MobileBottomNav
           currentTab={currentTab === 'work_detail' ? 'works' : currentTab}
           onSelectTab={(tab) => {
-            setSelectedWorkId(null);
             setCurrentTab(tab);
           }}
           onOpenMenu={() => setSidebarOpenMobile(true)}

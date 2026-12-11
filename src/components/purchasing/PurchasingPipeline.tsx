@@ -19,9 +19,10 @@ import {
 export const PurchasingPipeline: React.FC = () => {
   const {
     works,
-    requisitions,
-    orders,
-    receipts,
+    activeWorkId,
+    requisitions: allRequisitions,
+    orders: allOrders,
+    receipts: allReceipts,
     addRequisition,
     updateRequisitionStatus,
     addPurchaseOrder,
@@ -29,6 +30,10 @@ export const PurchasingPipeline: React.FC = () => {
     addReceipt,
   } = useData();
   const { canEdit } = useAuth();
+
+  const requisitions = allRequisitions.filter((r) => r.work_id === activeWorkId);
+  const orders = allOrders.filter((o) => o.work_id === activeWorkId);
+  const receipts = allReceipts.filter((r) => r.work_id === activeWorkId);
 
   const [activeTab, setActiveTab] = useState<'pipeline' | 'requisicoes' | 'pedidos' | 'recebimentos'>('pipeline');
   const [showReqModal, setShowReqModal] = useState(false);
@@ -39,7 +44,7 @@ export const PurchasingPipeline: React.FC = () => {
 
   // Form Requisição
   const [reqForm, setReqForm] = useState({
-    work_id: works[0]?.id || '',
+    work_id: activeWorkId || works[0]?.id || '',
     requester_name: '',
     request_date: new Date().toISOString().split('T')[0],
     priority: 'media' as PurchaseRequisition['priority'],
@@ -49,7 +54,7 @@ export const PurchasingPipeline: React.FC = () => {
 
   // Form Pedido
   const [orderForm, setOrderForm] = useState({
-    work_id: works[0]?.id || '',
+    work_id: activeWorkId || works[0]?.id || '',
     supplier_name: '',
     supplier_cnpj: '',
     cost_center: 'CC-GERAL',
@@ -62,7 +67,7 @@ export const PurchasingPipeline: React.FC = () => {
 
   // Form Recebimento
   const [receiptForm, setReceiptForm] = useState({
-    work_id: works[0]?.id || '',
+    work_id: activeWorkId || works[0]?.id || '',
     order_id: '',
     invoice_number: '',
     receipt_date: new Date().toISOString().split('T')[0],
@@ -71,6 +76,14 @@ export const PurchasingPipeline: React.FC = () => {
     discrepancies: '',
     notes: '',
   });
+
+  React.useEffect(() => {
+    if (activeWorkId) {
+      setReqForm((prev) => ({ ...prev, work_id: activeWorkId }));
+      setOrderForm((prev) => ({ ...prev, work_id: activeWorkId }));
+      setReceiptForm((prev) => ({ ...prev, work_id: activeWorkId }));
+    }
+  }, [activeWorkId]);
 
   const today = new Date().toISOString().split('T')[0];
 

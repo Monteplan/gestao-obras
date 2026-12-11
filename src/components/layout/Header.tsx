@@ -3,7 +3,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useData } from '../../contexts/DataContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { UserRole } from '../../types';
-import { Bell, Shield, LogOut, AlertTriangle, Clock, Sun, Moon, Menu } from 'lucide-react';
+import { Bell, Shield, LogOut, AlertTriangle, Clock, Sun, Moon, Menu, Building2 } from 'lucide-react';
 import { useDevice } from '../../contexts/DeviceContext';
 import { DeviceIndicatorBadge } from '../common/DeviceIndicatorBadge';
 import { DatabaseIndicatorBadge } from '../common/DatabaseIndicatorBadge';
@@ -16,7 +16,7 @@ interface HeaderProps {
 
 export const Header: React.FC<HeaderProps> = ({ currentTitle, breadcrumb = 'Plataforma', onMenuToggle }) => {
   const { user, role, logout } = useAuth();
-  const { works, stages, orders } = useData();
+  const { works, stages, orders, activeWorkId, setActiveWorkId } = useData();
   const { theme, toggleTheme } = useTheme();
   const { isMobileView, toggleSidebarMobile } = useDevice();
   const [showNotifications, setShowNotifications] = useState(false);
@@ -62,8 +62,32 @@ export const Header: React.FC<HeaderProps> = ({ currentTitle, breadcrumb = 'Plat
         </div>
       </div>
 
-      {/* Ações da Direita: Indicador de Dispositivo (Windows / Celular), Tema, Perfil e Notificações */}
+      {/* Ações da Direita: Seletor Global de Obra, Indicador de Dispositivo, Tema, Perfil e Notificações */}
       <div className="flex items-center space-x-1.5 sm:space-x-2.5 shrink-0">
+        {/* Seletor Global de Obra Ativa (sincronizado com TODAS as abas do sistema) */}
+        {works.length > 0 && (
+          <div
+            className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-50 border border-sky-300/80 text-[#004171] dark:bg-sky-950/60 dark:border-sky-700/80 dark:text-sky-300 shadow-sm"
+            title="Obra ativa em todas as abas do sistema"
+          >
+            <Building2 className="w-3.5 h-3.5 text-[#004171] dark:text-[#38bdf8] shrink-0" />
+            <span className="hidden xl:inline text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-bold">
+              Obra:
+            </span>
+            <select
+              value={activeWorkId}
+              onChange={(e) => setActiveWorkId(e.target.value)}
+              aria-label="Obra ativa em todas as abas"
+              className="bg-transparent text-xs font-bold text-[#004171] dark:text-sky-200 focus:outline-none cursor-pointer max-w-[140px] sm:max-w-[190px] truncate"
+            >
+              {works.map((w) => (
+                <option key={w.id} value={w.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                  {w.name} ({w.code})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         {/* Badge Inteligente de Identificação de Dispositivo (Windows x Celular) */}
         <DeviceIndicatorBadge compact={isMobileView} />
         {/* Badge de Conexão com Banco de Dados / Supabase */}

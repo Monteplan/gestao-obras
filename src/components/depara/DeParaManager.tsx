@@ -34,6 +34,8 @@ export const DeParaManager: React.FC = () => {
     budgetToErpMappings,
     erpToBudgetTotalizerMappings,
     incurredCosts,
+    activeWorkId,
+    setActiveWorkId,
     addBudgetToErpMapping,
     updateBudgetToErpMapping,
     deleteBudgetToErpMapping,
@@ -46,7 +48,13 @@ export const DeParaManager: React.FC = () => {
   const isEditable = canEdit('depara');
 
   const [activeTab, setActiveTab] = useState<'depara1' | 'depara2' | 'trail'>('depara1');
-  const [selectedWorkId, setSelectedWorkId] = useState<string>('all');
+  const [selectedWorkId, setSelectedWorkId] = useState<string>(activeWorkId || 'all');
+
+  React.useEffect(() => {
+    if (activeWorkId) {
+      setSelectedWorkId(activeWorkId);
+    }
+  }, [activeWorkId]);
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ativo' | 'inativo'>('all');
 
@@ -433,7 +441,11 @@ export const DeParaManager: React.FC = () => {
             <Filter className="w-4 h-4 text-slate-400 shrink-0" />
             <select
               value={selectedWorkId}
-              onChange={(e) => setSelectedWorkId(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setSelectedWorkId(val);
+                if (val !== 'all') setActiveWorkId(val);
+              }}
               className="w-full px-3 py-2 bg-slate-50 dark:bg-[#0c2336] border border-slate-200 dark:border-[#1c3e5c] rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-1 focus:ring-[#004171]"
             >
               <option value="all">Todas as Obras (Regras Globais e Específicas)</option>

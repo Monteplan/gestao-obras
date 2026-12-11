@@ -38,6 +38,8 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
 }) => {
   const {
     works,
+    activeWorkId,
+    setActiveWorkId,
     importPcoWorkbook: applyPcoImport,
     budgetToErpMappings,
     customBudgetDeParaDescMap,
@@ -45,7 +47,7 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
 
   const [step, setStep] = useState<WizardStep>(1);
   const [showUnlinkedList, setShowUnlinkedList] = useState(true);
-  const [selectedWorkId, setSelectedWorkId] = useState<string>(targetWork?.id || works[0]?.id || 'work-1');
+  const [selectedWorkId, setSelectedWorkId] = useState<string>(targetWork?.id || activeWorkId || works[0]?.id || 'work-1');
   const [confirmMismatchOverride, setConfirmMismatchOverride] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
@@ -57,11 +59,12 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (isOpen && targetWork?.id) {
-      setSelectedWorkId(targetWork.id);
+    if (isOpen) {
+      setSelectedWorkId(targetWork?.id || activeWorkId || works[0]?.id || 'work-1');
       setStep(1);
       setConfirmMismatchOverride(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, targetWork?.id]);
 
   if (!isOpen) return null;
@@ -208,6 +211,7 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
     setStep(5);
 
     try {
+      setActiveWorkId(parsedData.workId || selectedWorkId);
       if (applyPcoImport) {
         await applyPcoImport(parsedData);
       }

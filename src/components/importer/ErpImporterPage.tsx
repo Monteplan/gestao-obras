@@ -37,6 +37,8 @@ import { ATRIUM_DEPARA_RULES } from '../../lib/atrium-real-data';
 export const ErpImporterPage: React.FC = () => {
   const {
     works,
+    activeWorkId,
+    setActiveWorkId,
     budgetAccounts,
     importBatches,
     customDeParaRules,
@@ -48,7 +50,8 @@ export const ErpImporterPage: React.FC = () => {
 
   const [importType, setImportType] = useState<ErpImportType>('unified_erp_ledger');
   const [strategy, setStrategy] = useState<DeduplicationStrategy>('update_existing');
-  const [targetWorkId, setTargetWorkId] = useState<string>('work-1');
+  const targetWorkId = activeWorkId;
+  const setTargetWorkId = setActiveWorkId;
   const [detectedCostCenter, setDetectedCostCenter] = useState<string>('');
   const [file, setFile] = useState<File | null>(null);
   const [headers, setHeaders] = useState<string[]>([]);

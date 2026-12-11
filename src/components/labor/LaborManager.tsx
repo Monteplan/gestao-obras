@@ -18,6 +18,8 @@ import {
 export const LaborManager: React.FC = () => {
   const {
     works,
+    activeWorkId,
+    setActiveWorkId,
     stages,
     laborPeople,
     laborEntries,
@@ -28,13 +30,14 @@ export const LaborManager: React.FC = () => {
   const { canEdit } = useAuth();
 
   const [activeTab, setActiveTab] = useState<'apontamentos' | 'equipe'>('apontamentos');
-  const [selectedWorkId, setSelectedWorkId] = useState<string>(works[0]?.id || '');
+  const selectedWorkId = activeWorkId;
+  const setSelectedWorkId = setActiveWorkId;
   const [showPersonModal, setShowPersonModal] = useState(false);
   const [showEntryModal, setShowEntryModal] = useState(false);
 
   // Form Colaborador
   const [personForm, setPersonForm] = useState({
-    work_id: works[0]?.id || '',
+    work_id: activeWorkId || works[0]?.id || '',
     name: '',
     role_function: 'Pedreiro',
     team_contractor: 'Equipe Própria',
@@ -45,7 +48,7 @@ export const LaborManager: React.FC = () => {
 
   // Form Apontamento
   const [entryForm, setEntryForm] = useState({
-    work_id: works[0]?.id || '',
+    work_id: activeWorkId || works[0]?.id || '',
     stage_id: '',
     person_id: '',
     date: new Date().toISOString().split('T')[0],
@@ -59,6 +62,13 @@ export const LaborManager: React.FC = () => {
   const workStages = stages.filter((s) => s.work_id === selectedWorkId);
   const workPeople = laborPeople.filter((p) => p.work_id === selectedWorkId);
   const workEntries = laborEntries.filter((e) => e.work_id === selectedWorkId);
+
+  React.useEffect(() => {
+    if (selectedWorkId) {
+      setPersonForm((prev) => ({ ...prev, work_id: selectedWorkId }));
+      setEntryForm((prev) => ({ ...prev, work_id: selectedWorkId, stage_id: '', person_id: '' }));
+    }
+  }, [selectedWorkId]);
 
   // Totais
   const totalApprovedLaborCost = workEntries

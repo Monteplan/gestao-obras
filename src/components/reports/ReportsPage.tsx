@@ -19,6 +19,8 @@ import * as XLSX from 'xlsx';
 export const ReportsPage: React.FC = () => {
   const {
     works,
+    activeWorkId,
+    setActiveWorkId,
     stages,
     budgetItems,
     orders,
@@ -29,7 +31,13 @@ export const ReportsPage: React.FC = () => {
   } = useData();
 
   const [selectedReport, setSelectedReport] = useState<string>('resumo_executivo');
-  const [selectedWorkId, setSelectedWorkId] = useState<string>('todas');
+  const [selectedWorkId, setSelectedWorkId] = useState<string>(activeWorkId || 'todas');
+
+  React.useEffect(() => {
+    if (activeWorkId) {
+      setSelectedWorkId(activeWorkId);
+    }
+  }, [activeWorkId]);
   const [selectedState, setSelectedState] = useState<string>('todos');
   const [selectedCity, setSelectedCity] = useState<string>('todas');
   const [selectedEngineer, setSelectedEngineer] = useState<string>('todos');
@@ -283,7 +291,11 @@ export const ReportsPage: React.FC = () => {
           <span className="text-slate-400 font-medium">Obra:</span>
           <select
             value={selectedWorkId}
-            onChange={(e) => setSelectedWorkId(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setSelectedWorkId(val);
+              if (val !== 'todas') setActiveWorkId(val);
+            }}
             className="bg-slate-900 border border-slate-700 px-3 py-1.5 rounded-xl text-white font-semibold"
           >
             <option value="todas">Todas as Obras ({filteredWorks.length})</option>

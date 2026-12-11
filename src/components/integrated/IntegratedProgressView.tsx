@@ -31,9 +31,11 @@ import {
   Legend,
 } from 'recharts';
 
-export const IntegratedProgressView: React.FC<{ defaultWorkId?: string }> = ({ defaultWorkId }) => {
+export const IntegratedProgressView: React.FC<{ defaultWorkId?: string }> = () => {
   const {
     works,
+    activeWorkId,
+    setActiveWorkId,
     budgetVersions,
     budgetAccounts,
     incurredCosts,
@@ -43,9 +45,8 @@ export const IntegratedProgressView: React.FC<{ defaultWorkId?: string }> = ({ d
     erpToBudgetTotalizerMappings,
   } = useData();
 
-  const [selectedWorkId, setSelectedWorkId] = useState<string>(
-    defaultWorkId || works[0]?.id || 'work-1'
-  );
+  const selectedWorkId = activeWorkId;
+  const setSelectedWorkId = setActiveWorkId;
   const selectedWork = works.find((w) => w.id === selectedWorkId) || works[0];
 
   // Métricas do comparativo integrado para a obra selecionada

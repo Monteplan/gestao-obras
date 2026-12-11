@@ -19,12 +19,11 @@ interface BudgetManagerProps {
   selectedWorkId?: string;
 }
 
-export const BudgetManager: React.FC<BudgetManagerProps> = ({ selectedWorkId }) => {
-  const { works, budgetAccounts } = useData();
+export const BudgetManager: React.FC<BudgetManagerProps> = () => {
+  const { works, budgetAccounts, activeWorkId, setActiveWorkId } = useData();
 
-  const [currentWorkId, setCurrentWorkId] = useState<string>(
-    selectedWorkId || works[0]?.id || 'work-1'
-  );
+  const currentWorkId = activeWorkId;
+  const setCurrentWorkId = setActiveWorkId;
 
   const currentWork = useMemo(
     () => works.find((w) => w.id === currentWorkId) || works[0],

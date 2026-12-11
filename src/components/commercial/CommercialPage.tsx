@@ -27,8 +27,9 @@ import {
 } from 'lucide-react';
 
 export const CommercialPage: React.FC = () => {
-  const { works } = useData();
-  const [selectedWorkId, setSelectedWorkId] = useState<string>(works[0]?.id || 'work-1');
+  const { works, activeWorkId, setActiveWorkId } = useData();
+  const selectedWorkId = activeWorkId;
+  const setSelectedWorkId = setActiveWorkId;
   const currentWork = useMemo(
     () => works.find((w) => w.id === selectedWorkId) || works[0],
     [works, selectedWorkId]
@@ -39,10 +40,10 @@ export const CommercialPage: React.FC = () => {
     try {
       localStorage.removeItem('atrium_custom_commercial_units');
       localStorage.removeItem('atrium_real_commercial_units_v2');
-      const saved = localStorage.getItem(getCommercialStorageKey('work-1'));
+      const saved = localStorage.getItem(getCommercialStorageKey(selectedWorkId));
       if (saved) return JSON.parse(saved);
     } catch {}
-    return ATRIUM_COMMERCIAL_UNITS;
+    return selectedWorkId === 'work-1' ? ATRIUM_COMMERCIAL_UNITS : [];
   });
 
   const [showImportModal, setShowImportModal] = useState(false);

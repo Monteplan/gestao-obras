@@ -72,6 +72,10 @@ interface DataContextType {
   lastSyncedAt: string | null;
   syncWithSupabase: () => Promise<void>;
 
+  // Obra ativa global compartilhada entre TODAS as abas do sistema
+  activeWorkId: string;
+  setActiveWorkId: (workId: string) => void;
+
   works: Work[];
   stages: Stage[];
   budgetVersions: BudgetVersion[];
@@ -304,6 +308,28 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {}
     return loaded;
   });
+
+  // Obra ativa global compartilhada entre todas as abas (persistida no navegador)
+  const [activeWorkIdState, setActiveWorkIdState] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('gestao_obras_active_work_id');
+      if (saved && saved.trim() !== '') return saved;
+    } catch {}
+    return 'work-1';
+  });
+
+  const activeWorkId = React.useMemo(() => {
+    if (works.some((w) => w.id === activeWorkIdState)) return activeWorkIdState;
+    return works[0]?.id || 'work-1';
+  }, [works, activeWorkIdState]);
+
+  const setActiveWorkId = (workId: string) => {
+    if (!workId) return;
+    setActiveWorkIdState(workId);
+    try {
+      localStorage.setItem('gestao_obras_active_work_id', workId);
+    } catch {}
+  };
   const [measurementCompetencyByWork, setMeasurementCompetencyByWork] = useState<Record<string, string>>(() => {
     try {
       const saved = localStorage.getItem('gestao_obras_measurement_competency');
@@ -1223,6 +1249,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'gestao_obras_macro_periods_by_work',
         'gestao_obras_disbursement_by_work',
         'gestao_obras_custom_budget_depara_by_desc',
+        'gestao_obras_active_work_id',
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
@@ -3213,6 +3240,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         supabaseSyncStatus,
         lastSyncedAt,
         syncWithSupabase,
+        activeWorkId,
+        setActiveWorkId,
       }}
     >
       {children}

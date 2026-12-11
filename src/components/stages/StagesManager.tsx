@@ -32,9 +32,11 @@ interface StagesManagerProps {
   selectedWorkId?: string;
 }
 
-export const StagesManager: React.FC<StagesManagerProps> = ({ selectedWorkId }) => {
+export const StagesManager: React.FC<StagesManagerProps> = () => {
   const {
     works,
+    activeWorkId,
+    setActiveWorkId,
     stages,
     stageProgressHistory,
     addStage,
@@ -46,7 +48,8 @@ export const StagesManager: React.FC<StagesManagerProps> = ({ selectedWorkId }) 
   } = useData();
   const { canEdit } = useAuth();
 
-  const [currentWorkId, setCurrentWorkId] = useState<string>(selectedWorkId || works[0]?.id || '');
+  const currentWorkId = activeWorkId;
+  const setCurrentWorkId = setActiveWorkId;
   const [showAddModal, setShowAddModal] = useState(false);
   const [showProgressModal, setShowProgressModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);

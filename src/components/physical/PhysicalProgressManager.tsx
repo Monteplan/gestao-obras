@@ -1,14 +1,13 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { useData } from '../../contexts/DataContext';
 import { Ruler, Building2 } from 'lucide-react';
 import { AtriumPhysicalDashboard } from '../works/atrium/AtriumPhysicalDashboard';
 
-export const PhysicalProgressManager: React.FC<{ defaultWorkId?: string }> = ({ defaultWorkId }) => {
-  const { works } = useData();
+export const PhysicalProgressManager: React.FC<{ defaultWorkId?: string }> = () => {
+  const { works, activeWorkId, setActiveWorkId } = useData();
 
-  const [selectedWorkId, setSelectedWorkId] = useState<string>(
-    defaultWorkId || works[0]?.id || 'work-1'
-  );
+  const selectedWorkId = activeWorkId;
+  const setSelectedWorkId = setActiveWorkId;
   const selectedWork = works.find((w) => w.id === selectedWorkId) || works[0];
 
   return (

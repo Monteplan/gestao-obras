@@ -12,12 +12,11 @@ interface FinancialProgressManagerProps {
   defaultWorkId?: string;
 }
 
-export const FinancialProgressManager: React.FC<FinancialProgressManagerProps> = ({ defaultWorkId }) => {
-  const { works } = useData();
+export const FinancialProgressManager: React.FC<FinancialProgressManagerProps> = () => {
+  const { works, activeWorkId, setActiveWorkId } = useData();
 
-  const [selectedWorkId, setSelectedWorkId] = useState<string>(
-    defaultWorkId || works[0]?.id || 'work-1'
-  );
+  const selectedWorkId = activeWorkId;
+  const setSelectedWorkId = setActiveWorkId;
   const currentWork = useMemo(
     () => works.find((w) => w.id === selectedWorkId) || works[0],
     [works, selectedWorkId]
