@@ -55,6 +55,12 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
 
   const [parsedData, setParsedData] = useState<PcoParsedData | null>(null);
   const [validationResult, setValidationResult] = useState<PcoValidationResult | null>(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<{
+    cloudSaved: boolean;
+    cloudError?: string;
+    budgetSaved?: boolean;
+    budgetError?: string;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -63,6 +69,7 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
       setSelectedWorkId(targetWork?.id || activeWorkId || works[0]?.id || 'work-1');
       setStep(1);
       setConfirmMismatchOverride(false);
+      setCloudSyncStatus(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, targetWork?.id]);
@@ -208,12 +215,16 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
   const handleConfirmImport = async () => {
     if (!parsedData) return;
     setLoading(true);
+    setCloudSyncStatus(null);
     setStep(5);
 
     try {
       setActiveWorkId(parsedData.workId || selectedWorkId);
       if (applyPcoImport) {
-        await applyPcoImport(parsedData);
+        const saveResult = await applyPcoImport(parsedData);
+        if (saveResult) {
+          setCloudSyncStatus(saveResult);
+        }
       }
       if (onImportComplete) {
         onImportComplete(parsedData);
@@ -221,7 +232,7 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
       setTimeout(() => {
         setLoading(false);
         setStep(6);
-      }, 700);
+      }, 500);
     } catch (err: any) {
       setLoading(false);
       setErrorMsg(`Erro ao salvar importação: ${err.message || err}`);
@@ -790,7 +801,43 @@ export const PcoImportModal: React.FC<PcoImportModalProps> = ({
                       : `${parsedData.real!.recordCount.toLocaleString('pt-BR')} registros`}
                   </span>
                 </div>
+                {parsedData.format === 'sala_tecnica_5_sheets' && parsedData.macro_periods.length > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Término Planejado (100%):</span>
+                    <span className="font-bold text-indigo-600 dark:text-indigo-400">
+                      {parsedData.macro_periods[parsedData.macro_periods.length - 1]?.period_label}
+                    </span>
+                  </div>
+                )}
               </div>
+
+              {cloudSyncStatus && (
+                <div
+                  className={`p-3 rounded-xl border max-w-md mx-auto text-left text-xs flex items-start gap-2.5 ${
+                    cloudSyncStatus.cloudSaved && cloudSyncStatus.budgetSaved !== false
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                      : 'bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  {cloudSyncStatus.cloudSaved && cloudSyncStatus.budgetSaved !== false ? (
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  )}
+                  <div>
+                    <div className="font-bold">
+                      {cloudSyncStatus.cloudSaved && cloudSyncStatus.budgetSaved !== false
+                        ? 'Sincronizado no Supabase Cloud'
+                        : 'Salvo apenas neste navegador (falha na nuvem)'}
+                    </div>
+                    <div className="text-[11px] opacity-90 mt-0.5">
+                      {cloudSyncStatus.cloudSaved && cloudSyncStatus.budgetSaved !== false
+                        ? 'Obra, EAP, Curva S e Orçamento gravados na nuvem e disponíveis em todos os acessos.'
+                        : `Detalhe: ${cloudSyncStatus.cloudError || cloudSyncStatus.budgetError || 'Sessão não autenticada'}. Refaça o login e importe novamente para persistir na nuvem.`}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div className="flex items-center justify-center gap-3 pt-2">
                 <button

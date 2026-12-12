@@ -194,7 +194,12 @@ interface DataContextType {
 
   // PCO Import Engine
   pcoImportProfiles: PcoImportProfile[];
-  importPcoWorkbook: (parsed: PcoParsedData) => Promise<void>;
+  importPcoWorkbook: (parsed: PcoParsedData) => Promise<{
+    cloudSaved: boolean;
+    cloudError?: string;
+    budgetSaved?: boolean;
+    budgetError?: string;
+  }>;
 
   // System
   resetToSeedData: () => void;
@@ -2955,8 +2960,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setWorks((prev) => prev.map((w) => (w.id === workId ? { ...w, ...workUpdates, updated_at: nowIso } : w)));
 
     // 5. Persistência completa no Supabase Cloud (public.works + public.budget_versions + public.budget_accounts)
+    let cloudSaved = false;
+    let cloudError: string | undefined;
+    let budgetSaved: boolean | undefined;
+    let budgetError: string | undefined;
+
     if (mergedUpdatedWork) {
-      await saveWorkToSupabase(mergedUpdatedWork, {
+      const workSaveRes = await saveWorkToSupabase(mergedUpdatedWork, {
         activeCompetency: refCompetency,
         updatedAt: nowIso,
         snapshots: Object.keys(updatedWorkSnapshotsOnly).length > 0 ? updatedWorkSnapshotsOnly : undefined,
@@ -2966,9 +2976,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         disbursementSchedule: importedDisbursement.length > 0 ? importedDisbursement : undefined,
         salaTecnicaSummary: parsed.sala_tecnica_summary,
       });
+      cloudSaved = workSaveRes.success;
+      if (!workSaveRes.success) {
+        cloudError = workSaveRes.error || 'Falha ao gravar dados da obra na nuvem.';
+      }
 
       if (newAccounts.length > 0) {
-        await saveBudgetAccountsToSupabase(
+        const budgetSaveRes = await saveBudgetAccountsToSupabase(
           mergedUpdatedWork,
           newAccounts.map((a, i) => ({
             code: a.code,
@@ -2985,6 +2999,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             original_row_number: i + 1,
           }))
         );
+        budgetSaved = budgetSaveRes.success;
+        if (!budgetSaveRes.success) {
+          budgetError = budgetSaveRes.error || 'Falha ao gravar linhas do orçamento na nuvem.';
+          if (!cloudError) cloudError = budgetError;
+        }
       }
     }
 
@@ -3105,8 +3124,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isSalaTecnica ? 'Importação Planejamento Sala Técnica' : 'Importação PCO',
       'pco_imports',
       workId,
-      `Planilha "${parsed.fileName}" importada com sucesso para ${targetWork?.name || workId}: Orçado ${formatBRL(totalPlannedBudget)}, Avanço ${physicalPercent.toFixed(2)}%, ${generatedStagesForWork.length} etapas EAP e ${importedMacroPeriods.length} meses na Curva S.`
+      `Planilha "${parsed.fileName}" importada com sucesso para ${targetWork?.name || workId}: Orçado ${formatBRL(totalPlannedBudget)}, Avanço ${physicalPercent.toFixed(2)}%, ${generatedStagesForWork.length} etapas EAP e ${importedMacroPeriods.length} meses na Curva S.${cloudSaved ? ' (Sincronizado no Supabase Cloud)' : ` (Aviso Nuvem: ${cloudError || 'somente local'})`}`
     );
+
+    return { cloudSaved, cloudError, budgetSaved, budgetError };
   };
 
   const resetToSeedData = () => {

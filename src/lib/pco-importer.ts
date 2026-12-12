@@ -1354,7 +1354,15 @@ export function parseSalaTecnicaWorkbook(
         const lbl = normalizeKey(String(getCell(r, c)?.v || ''));
         const nextVal = getCell(r, c + 1)?.v;
         if (lbl.includes('data-base') && nextVal !== undefined) {
-          baseBudgetDate = excelSerialToDateString(nextVal);
+          const parsedBase = parseMonthLabelToPeriod(nextVal);
+          if (parsedBase) {
+            baseBudgetDate = parsedBase.startDate;
+          } else {
+            const ds = excelSerialToDateString(nextVal);
+            if (/^\d{4}-\d{2}-\d{2}$/.test(ds)) {
+              baseBudgetDate = ds;
+            }
+          }
         }
         if (lbl.includes('mes de referencia') && nextVal !== undefined && !resumoSheet) {
           refMonthLabel = String(nextVal).trim().toUpperCase();
@@ -1368,9 +1376,40 @@ export function parseSalaTecnicaWorkbook(
       }
     }
 
+    // Extrai linhas filhas referenciadas por fórmulas totalizadoras de Grupo na coluna Valor Orçado
+    // Ex.: SUM(G52:G59), G126+G127, G189 (ignora fórmulas aritméticas de itens como 127200*0.85)
+    const valorColLetter = XLSX.utils.encode_col(colValor).toUpperCase();
+    const extractFormulaChildRows = (formula?: string): Set<number> => {
+      const rows = new Set<number>();
+      if (!formula) return rows;
+      const f = String(formula).trim().replace(/^=/, '').toUpperCase();
+      if (!f || /[*\/]/.test(f)) return rows;
+      const rangeRe = new RegExp(`\\$?${valorColLetter}\\$?(\\d+)\\s*:\\s*\\$?${valorColLetter}\\$?(\\d+)`, 'g');
+      let m: RegExpExecArray | null;
+      while ((m = rangeRe.exec(f)) !== null) {
+        const start = parseInt(m[1], 10);
+        const end = parseInt(m[2], 10);
+        if (!isNaN(start) && !isNaN(end) && end >= start && end - start <= 2000) {
+          for (let rowNum = start; rowNum <= end; rowNum++) rows.add(rowNum);
+        }
+      }
+      const stripped = f.replace(/SUM\s*\(/g, '').replace(/[()+,;\s]/g, '');
+      const cellOnlyRe = new RegExp(`^(?:\\$?${valorColLetter}\\$?\\d+(?::\\$?${valorColLetter}\\$?\\d+)?)+$`);
+      if (cellOnlyRe.test(stripped)) {
+        const singleRe = new RegExp(`\\$?${valorColLetter}\\$?(\\d+)`, 'g');
+        while ((m = singleRe.exec(f)) !== null) {
+          const rowNum = parseInt(m[1], 10);
+          if (!isNaN(rowNum)) rows.add(rowNum);
+        }
+      }
+      return rows;
+    };
+
     const groupByKey = new Map<string, RawSalaGroup>();
+    const excelRowToParentGroup = new Map<number, RawSalaGroup>();
 
     for (let r = headerRow + 1; r <= range.e.r; r++) {
+      const excelRow = r + 1;
       const gRaw = getCell(r, colGrupo)?.v;
       const sRaw = getCell(r, colServico)?.v;
       const g = gRaw !== undefined && gRaw !== null ? String(gRaw).trim() : '';
@@ -1394,21 +1433,25 @@ export function parseSalaTecnicaWorkbook(
       const inccVal = inccCell !== undefined ? parseNumericCell(inccCell) : saldoVal * inccFactor;
       const statusText = String(getCell(r, colStatus)?.v || '').trim();
 
-      const hasSumFormula = Boolean(valCell?.f && /^=?\s*SUM\(/i.test(String(valCell.f).trim()));
+      const parentFromSum = excelRowToParentGroup.get(excelRow);
+      const childRowsFromFormula = parentFromSum ? new Set<number>() : extractFormulaChildRows(valCell?.f);
+      const hasSumFormula = childRowsFromFormula.size > 0;
       const isNoUnidQtd =
         (unidRaw === undefined || unidRaw === null || String(unidRaw).trim() === '') &&
         (qtdRaw === undefined || qtdRaw === null || String(qtdRaw).trim() === '');
       const isGroupRow =
-        hasSumFormula ||
-        (isNoUnidQtd &&
-          !rawContaSws &&
-          (normalizeKey(g) === normalizeKey(s) || normalizeKey(s).startsWith(normalizeKey(g))));
+        !parentFromSum &&
+        (hasSumFormula ||
+          (isNoUnidQtd &&
+            !rawContaSws &&
+            (normalizeKey(g) === normalizeKey(s) || normalizeKey(s).startsWith(normalizeKey(g)))));
 
       const gKey = normalizeKey(g || s);
       if (isGroupRow) {
-        if (!groupByKey.has(gKey)) {
+        let grp = groupByKey.get(gKey);
+        if (!grp) {
           const gIdx = parsedGroups.length + 1;
-          const grp: RawSalaGroup = {
+          grp = {
             index: gIdx,
             code: `${String(gIdx).padStart(2, '0')}.0`,
             name: g || s,
@@ -1420,18 +1463,25 @@ export function parseSalaTecnicaWorkbook(
             inccBalance: inccVal,
             status: statusText,
             isIndirect: isIndirectGroupName(g || s),
-            excelRow: r + 1,
+            excelRow,
             items: [],
             consolidatedSubstages: [],
           };
           parsedGroups.push(grp);
           groupByKey.set(gKey, grp);
         }
+        // Mapeia todas as linhas filhas do SUM(Gstart:Gend) para este grupo pai (evita vazamento de subitens com Grupo diferente)
+        childRowsFromFormula.forEach((childRow) => {
+          if (childRow !== excelRow) {
+            excelRowToParentGroup.set(childRow, grp!);
+          }
+        });
         continue;
       }
 
       // Item analítico (linha do orçamento: Material/Serviço ou Salários - Obra)
-      let parentGroup = groupByKey.get(gKey);
+      // Prioriza o grupo pai explícito do SUM(...) quando a linha pertence ao intervalo somado pelo grupo
+      let parentGroup = parentFromSum || groupByKey.get(gKey);
       if (!parentGroup) {
         const gIdx = parsedGroups.length + 1;
         parentGroup = {
@@ -1503,48 +1553,70 @@ export function parseSalaTecnicaWorkbook(
         grp.inccBalance = Number(sumI.toFixed(2));
 
         // Pareia ocorrências de Material/Serviço com suas respectivas ocorrências de Salários - Obra (ex.: 1ª com 1ª, 2ª com 2ª)
+        // E consolida duplicidades de Salários - Obra onde uma das linhas está zerada (R$ 0,00)
         const slotsByKey = new Map<string, RawConsolidatedSubstage[]>();
         const nonSalOcc = new Map<string, number>();
         const salOcc = new Map<string, number>();
 
+        const createSlot = (it: RawSalaItem): RawConsolidatedSubstage => ({
+          groupIndex: grp.index,
+          groupName: grp.name,
+          code: '',
+          serviceName: it.serviceName,
+          unit: it.unit,
+          quantity: it.quantity,
+          valor: it.valor,
+          executedPercent: it.executedPercent,
+          executedValue: it.executedValue,
+          remainingValue: it.remainingValue,
+          inccBalance: it.inccBalance,
+          status: it.status,
+          hasSplitLaborAndMaterial: false,
+          sourceItems: [it],
+        });
+
         grp.items.forEach((it) => {
           const sKey = normalizeKey(it.serviceName);
-          const counter = it.isSalary ? salOcc : nonSalOcc;
-          const occIdx = counter.get(sKey) || 0;
-          counter.set(sKey, occIdx + 1);
-
           if (!slotsByKey.has(sKey)) slotsByKey.set(sKey, []);
           const slots = slotsByKey.get(sKey)!;
 
-          if (slots[occIdx]) {
-            const slot = slots[occIdx];
-            slot.valor += it.valor;
-            slot.executedValue += it.executedValue;
-            slot.remainingValue += it.remainingValue;
-            slot.inccBalance += it.inccBalance;
-            slot.sourceItems.push(it);
-            slot.hasSplitLaborAndMaterial =
-              slot.sourceItems.some((x) => x.isSalary) && slot.sourceItems.some((x) => !x.isSalary);
+          let targetSlot: RawConsolidatedSubstage | undefined;
+          if (!it.isSalary) {
+            const occIdx = nonSalOcc.get(sKey) || 0;
+            nonSalOcc.set(sKey, occIdx + 1);
+            targetSlot = slots[occIdx];
+            if (!targetSlot) {
+              targetSlot = createSlot(it);
+              slots[occIdx] = targetSlot;
+              grp.consolidatedSubstages.push(targetSlot);
+              return;
+            }
           } else {
-            const newSlot: RawConsolidatedSubstage = {
-              groupIndex: grp.index,
-              groupName: grp.name,
-              code: '',
-              serviceName: it.serviceName,
-              unit: it.unit,
-              quantity: it.quantity,
-              valor: it.valor,
-              executedPercent: it.executedPercent,
-              executedValue: it.executedValue,
-              remainingValue: it.remainingValue,
-              inccBalance: it.inccBalance,
-              status: it.status,
-              hasSplitLaborAndMaterial: false,
-              sourceItems: [it],
-            };
-            slots[occIdx] = newSlot;
-            grp.consolidatedSubstages.push(newSlot);
+            const occIdx = salOcc.get(sKey) || 0;
+            if (occIdx < slots.length) {
+              salOcc.set(sKey, occIdx + 1);
+              targetSlot = slots[occIdx];
+            } else if (
+              slots.length > 0 &&
+              (Math.abs(it.valor) < 0.005 || Math.abs(slots[slots.length - 1].valor) < 0.005)
+            ) {
+              targetSlot = slots[slots.length - 1];
+            } else {
+              salOcc.set(sKey, occIdx + 1);
+              targetSlot = createSlot(it);
+              slots[occIdx] = targetSlot;
+              grp.consolidatedSubstages.push(targetSlot);
+              return;
+            }
           }
+
+          targetSlot.valor += it.valor;
+          targetSlot.executedValue += it.executedValue;
+          targetSlot.remainingValue += it.remainingValue;
+          targetSlot.inccBalance += it.inccBalance;
+          targetSlot.sourceItems.push(it);
+          targetSlot.hasSplitLaborAndMaterial =
+            targetSlot.sourceItems.some((x) => x.isSalary) && targetSlot.sourceItems.some((x) => !x.isSalary);
         });
 
         // Finaliza códigos sequenciais (01.01, 01.02...) e sincroniza o código em todas as linhas-origem (Material + Salários)
@@ -1584,11 +1656,14 @@ export function parseSalaTecnicaWorkbook(
   let scheduleEndDate = refPeriod.endDate;
   let scheduleMatchedItems = 0;
 
-  if (planPctSheet) {
-    const pRows: any[][] = XLSX.utils.sheet_to_json(planPctSheet, { header: 1, defval: null });
-    let pHeaderIdx = 0;
-    let pColGrupo = 0;
-    let pColServico = 1;
+  if (planPctSheet && planPctSheet['!ref']) {
+    const pRange = XLSX.utils.decode_range(planPctSheet['!ref']);
+    const getPlanCell = (r: number, c: number) => planPctSheet[XLSX.utils.encode_cell({ r, c })];
+
+    let pHeaderIdx = pRange.s.r;
+    let pColGrupo = pRange.s.c;
+    let pColServico = pRange.s.c + 1;
+    let pColSaldo = -1;
     let pColSoma = -1;
     let pColValid = -1;
     const monthCols: {
@@ -1601,21 +1676,23 @@ export function parseSalaTecnicaWorkbook(
       month: number;
     }[] = [];
 
-    for (let r = 0; r < Math.min(8, pRows.length); r++) {
-      const row = pRows[r] || [];
+    for (let r = pRange.s.r; r <= Math.min(pRange.s.r + 7, pRange.e.r); r++) {
       const foundMonths: typeof monthCols = [];
       let fG = -1;
       let fS = -1;
+      let fSaldo = -1;
       let fSoma = -1;
       let fVal = -1;
-      for (let c = 0; c < row.length; c++) {
-        const txt = normalizeKey(String(row[c] || ''));
+      for (let c = pRange.s.c; c <= pRange.e.c; c++) {
+        const rawVal = getPlanCell(r, c)?.v;
+        const txt = normalizeKey(String(rawVal || ''));
         if (txt === 'grupo') fG = c;
         else if (txt.includes('servico') || txt.includes('atividade')) fS = c;
+        else if ((txt.includes('saldo') && txt.includes('executar')) || txt.includes('% fisico')) fSaldo = c;
         else if (txt.includes('soma planejada')) fSoma = c;
         else if (txt.includes('validacao')) fVal = c;
         else {
-          const parsedM = parseMonthLabelToPeriod(row[c]);
+          const parsedM = parseMonthLabelToPeriod(rawVal);
           if (parsedM) {
             foundMonths.push({ colIdx: c, ...parsedM });
           }
@@ -1625,6 +1702,7 @@ export function parseSalaTecnicaWorkbook(
         pHeaderIdx = r;
         if (fG >= 0) pColGrupo = fG;
         if (fS >= 0) pColServico = fS;
+        pColSaldo = fSaldo;
         pColSoma = fSoma;
         pColValid = fVal;
         monthCols.push(...foundMonths);
@@ -1635,33 +1713,84 @@ export function parseSalaTecnicaWorkbook(
     if (monthCols.length > 0) {
       scheduleEndDate = monthCols[monthCols.length - 1].endDate;
 
-      // Indexa subetapas consolidadas por fila (group||service) para casar 1-a-1 com 02_PLANEJAMENTO %
+      // Índice 1 (exato por linha do Excel em 01_BASE ORÇAMENTO): imune a nomes truncados ou espaços extras
+      const subByExcelRow = new Map<number, RawConsolidatedSubstage>();
+      // Índice 2 (fila exata group||service)
       const subQueueByKey = new Map<string, RawConsolidatedSubstage[]>();
+      // Índice 3 (por grupo, para matching por prefixo em descrições truncadas)
+      const subsByGroupKey = new Map<string, RawConsolidatedSubstage[]>();
+
       allConsolidatedSubstages.forEach((sub) => {
-        const key = `${normalizeKey(sub.groupName)}||${normalizeKey(sub.serviceName)}`;
+        sub.sourceItems.forEach((src) => {
+          if (src.excelRow > 0 && !subByExcelRow.has(src.excelRow)) {
+            subByExcelRow.set(src.excelRow, sub);
+          }
+        });
+        const gKey = normalizeKey(sub.groupName);
+        const key = `${gKey}||${normalizeKey(sub.serviceName)}`;
         if (!subQueueByKey.has(key)) subQueueByKey.set(key, []);
         subQueueByKey.get(key)!.push(sub);
+        if (!subsByGroupKey.has(gKey)) subsByGroupKey.set(gKey, []);
+        subsByGroupKey.get(gKey)!.push(sub);
       });
+
       const consumedSubs = new Set<RawConsolidatedSubstage>();
       const monthlyBudgetGain = monthCols.map(() => 0);
 
-      for (let r = pHeaderIdx + 1; r < pRows.length; r++) {
-        const row = pRows[r] || [];
-        const g = String(row[pColGrupo] || '').trim();
-        const s = String(row[pColServico] || '').trim();
+      for (let r = pHeaderIdx + 1; r <= pRange.e.r; r++) {
+        const g = String(getPlanCell(r, pColGrupo)?.v ?? '').trim();
+        const s = String(getPlanCell(r, pColServico)?.v ?? '').trim();
         if (!g && !s) continue;
 
         // Pula linhas totalizadoras de Grupo na aba 02_PLANEJAMENTO % (não possuem Soma planejada nem Validação preenchidos)
         const hasValidationCols = pColSoma >= 0 && pColValid >= 0;
+        const somaRaw = pColSoma >= 0 ? getPlanCell(r, pColSoma)?.v : undefined;
+        const validRaw = pColValid >= 0 ? getPlanCell(r, pColValid)?.v : undefined;
         const isGroupHeaderInPlan =
           hasValidationCols &&
-          (row[pColSoma] === null || row[pColSoma] === undefined || String(row[pColSoma]).trim() === '') &&
-          (row[pColValid] === null || row[pColValid] === undefined || String(row[pColValid]).trim() === '');
+          (somaRaw === null || somaRaw === undefined || String(somaRaw).trim() === '') &&
+          (validRaw === null || validRaw === undefined || String(validRaw).trim() === '');
         if (isGroupHeaderInPlan) continue;
 
-        const key = `${normalizeKey(g)}||${normalizeKey(s)}`;
-        const queue = subQueueByKey.get(key);
-        const matchedSub = queue ? queue.find((sub) => !consumedSubs.has(sub)) : undefined;
+        let matchedSub: RawConsolidatedSubstage | undefined;
+
+        // Camada 1: Casamento exato pela referência de linha na fórmula da coluna "% físico saldo a executar"
+        // (ex.: =1-'01_BASE ORÇAMENTO'!H113 -> linha 113 da 01_BASE ORÇAMENTO)
+        if (pColSaldo >= 0) {
+          const saldoFormula = getPlanCell(r, pColSaldo)?.f;
+          if (saldoFormula) {
+            const refMatch = String(saldoFormula).match(/!\$?[A-Z]+\$?(\d+)\b/i);
+            if (refMatch) {
+              const refRow = parseInt(refMatch[1], 10);
+              const candidate = subByExcelRow.get(refRow);
+              if (candidate && !consumedSubs.has(candidate)) {
+                matchedSub = candidate;
+              }
+            }
+          }
+        }
+
+        // Camada 2: Casamento exato por chave normalizada (grupo||serviço)
+        if (!matchedSub) {
+          const key = `${normalizeKey(g)}||${normalizeKey(s)}`;
+          const queue = subQueueByKey.get(key);
+          matchedSub = queue ? queue.find((sub) => !consumedSubs.has(sub)) : undefined;
+        }
+
+        // Camada 3: Casamento por prefixo dentro do mesmo grupo (descrições truncadas na aba 02_PLANEJAMENTO %)
+        if (!matchedSub) {
+          const normG = normalizeKey(g);
+          const normS = normalizeKey(s);
+          if (normS.length >= 10) {
+            const groupCandidates = subsByGroupKey.get(normG) || allConsolidatedSubstages;
+            matchedSub = groupCandidates.find((sub) => {
+              if (consumedSubs.has(sub)) return false;
+              const normSub = normalizeKey(sub.serviceName);
+              return normSub.startsWith(normS) || normS.startsWith(normSub);
+            });
+          }
+        }
+
         if (!matchedSub) continue;
 
         consumedSubs.add(matchedSub);
@@ -1671,11 +1800,11 @@ export function parseSalaTecnicaWorkbook(
         let lastActiveEnd: string | undefined;
 
         monthCols.forEach((mc, mIdx) => {
-          const rawVal = parseNumericCell(row[mc.colIdx]);
+          const rawVal = parseNumericCell(getPlanCell(r, mc.colIdx)?.v);
           if (rawVal > 0) {
             const frac = rawVal > 1.0001 ? rawVal / 100 : rawVal;
             // Usa o orçamento consolidado (Material + Salários - Obra) da subetapa!
-            monthlyBudgetGain[mIdx] += matchedSub.valor * frac;
+            monthlyBudgetGain[mIdx] += matchedSub!.valor * frac;
             if (!firstActiveStart) firstActiveStart = mc.startDate;
             lastActiveEnd = mc.endDate;
           }
@@ -1692,9 +1821,20 @@ export function parseSalaTecnicaWorkbook(
 
         // Replica as datas planejadas para todas as linhas-origem (Material e Salários - Obra)
         matchedSub.sourceItems.forEach((src) => {
-          src.plannedStart = matchedSub.plannedStart;
-          src.plannedEnd = matchedSub.plannedEnd;
+          src.plannedStart = matchedSub!.plannedStart;
+          src.plannedEnd = matchedSub!.plannedEnd;
         });
+      }
+
+      // Identifica o último mês futuro efetivamente planejado (ignora colunas-template zeradas à direita, ex.: Fev/27..Jun/27)
+      let lastActiveFutureIdx = -1;
+      monthCols.forEach((mc, mIdx) => {
+        if (mc.periodKey > refPeriod.periodKey && monthlyBudgetGain[mIdx] > 0.01) {
+          lastActiveFutureIdx = mIdx;
+        }
+      });
+      if (lastActiveFutureIdx >= 0) {
+        scheduleEndDate = monthCols[lastActiveFutureIdx].endDate;
       }
 
       // Monta a Curva S Mensal completa:
@@ -1723,13 +1863,15 @@ export function parseSalaTecnicaWorkbook(
         actual_percent_accumulated: Number(computedExecPercent.toFixed(2)),
       });
 
-      // 3) Meses futuros planejados (OUT/26 .. DEZ/27 -> 100,00%) + desembolso INCC recalculado completo (Material + Salários)
+      // 3) Meses futuros efetivamente planejados (até lastActiveFutureIdx -> 100,00%) + desembolso INCC recalculado completo (Material + Salários)
       let runningAcc = computedExecPercent;
+      const effectiveEndIdx = lastActiveFutureIdx >= 0 ? lastActiveFutureIdx : monthCols.length - 1;
       monthCols.forEach((mc, mIdx) => {
         if (mc.periodKey <= refPeriod.periodKey) return;
+        if (mIdx > effectiveEndIdx) return;
         const gainPct = finalTotalBudget > 0 ? (monthlyBudgetGain[mIdx] / finalTotalBudget) * 100 : 0;
         runningAcc += gainPct;
-        const isLast = mIdx === monthCols.length - 1;
+        const isLast = mIdx === effectiveEndIdx;
         const clampedAcc = isLast && Math.abs(runningAcc - 100) < 0.5 ? 100 : Math.min(100, Number(runningAcc.toFixed(2)));
         monthlyPeriods.push({
           period_key: mc.periodKey,
@@ -1798,6 +1940,10 @@ export function parseSalaTecnicaWorkbook(
         });
       });
       totalPlannedDisbursementIncc = Number(totalPlannedDisbursementIncc.toFixed(2));
+      // Remove meses-template zerados à direita (ex.: Fev/27..Jun/27 sem desembolso)
+      while (disbursementSchedule.length > 1 && disbursementSchedule[disbursementSchedule.length - 1].planned_amount <= 0.01) {
+        disbursementSchedule.pop();
+      }
     }
   }
 

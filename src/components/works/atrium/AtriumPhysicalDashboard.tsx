@@ -289,6 +289,7 @@ export const AtriumPhysicalDashboard: React.FC<AtriumPhysicalDashboardProps> = (
         }
       } else if (idx > currIdx && !reached100) {
         runningProj = Number(Math.min(100, runningProj + p.planned_percent_month).toFixed(2));
+        if (runningProj >= 99.95) runningProj = 100;
         projVal = runningProj;
         if (runningProj >= 100) {
           reached100 = true;

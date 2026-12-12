@@ -530,6 +530,24 @@ export async function saveWorkToSupabase(
       } catch {}
     }
 
+    const sanitizeSqlDate = (raw?: string | null, fallback?: string | null): string | null => {
+      if (!raw) return fallback ?? null;
+      const trimmed = String(raw).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+      const isoPrefix = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (isoPrefix) return isoPrefix[1];
+      const ptMonths: Record<string, string> = {
+        JAN: '01', FEV: '02', MAR: '03', ABR: '04', MAI: '05', JUN: '06',
+        JUL: '07', AGO: '08', SET: '09', OUT: '10', NOV: '11', DEZ: '12',
+      };
+      const mMatch = trimmed.toUpperCase().match(/^([A-Z]{3})[\/\- ](\d{2,4})$/);
+      if (mMatch && ptMonths[mMatch[1]]) {
+        const yr = mMatch[2].length === 2 ? `20${mMatch[2]}` : mMatch[2];
+        return `${yr}-${ptMonths[mMatch[1]]}-01`;
+      }
+      return fallback ?? null;
+    };
+
     const payload = {
       id: supabaseWorkUuid,
       organization_id: '11111111-1111-1111-1111-111111111111',
@@ -546,10 +564,10 @@ export async function saveWorkToSupabase(
       engineer_name: work.engineer_name || null,
       manager_name: work.manager_name || 'Gestor Monteplan',
       project_type: work.project_type || 'Residencial Multifamiliar',
-      planned_start: work.planned_start || '2025-01-01',
-      planned_end: work.planned_end || '2027-12-31',
-      actual_start: work.actual_start || null,
-      actual_end: work.actual_end || null,
+      planned_start: sanitizeSqlDate(work.planned_start, '2025-01-01'),
+      planned_end: sanitizeSqlDate(work.planned_end, '2027-12-31'),
+      actual_start: sanitizeSqlDate(work.actual_start, null),
+      actual_end: sanitizeSqlDate(work.actual_end, null),
       contract_value: Number(work.contract_value || 0),
       status: work.status || 'em_andamento',
       progress_percent: Number(work.progress_percent || 0),
