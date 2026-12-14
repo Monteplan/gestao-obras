@@ -53,6 +53,7 @@ import {
 import { calculateWeightedProgress, calculatePhysicalProgressWeighted, simulateInccAdjustment, formatBRL } from '../lib/utils';
 import { useAuth } from './AuthContext';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { geocodeAddress, hasAddressChanged, normalizeAddressPart } from '../lib/geocoding';
 import {
   fetchAllFromSupabase,
   saveImportedEntriesToSupabase,
@@ -205,6 +206,45 @@ interface DataContextType {
   resetToSeedData: () => void;
 }
 
+// Coordenadas aproximadas legadas do seed antigo (para autocorreção automática em localStorage e Supabase)
+const LEGACY_APPROX_SEED_COORDS: Record<string, { lat: number; lng: number; oldPostal?: string }> = {
+  'OBR-001': { lat: -3.7319, lng: -38.4989 },
+  'OBR-002': { lat: -3.7335, lng: -38.5022, oldPostal: '60170-020' },
+  'OBR-003': { lat: -3.8340, lng: -38.4890 },
+  'OBR-004': { lat: -8.0381, lng: -34.8967 },
+  'OBR-005': { lat: -8.0335, lng: -34.9122 },
+  'OBR-006': { lat: -2.5036, lng: -44.2934 },
+  'OBR-007': { lat: -5.0745, lng: -42.7798 },
+};
+
+function healLegacyWorkCoords(work: Work): Work {
+  const legacy = LEGACY_APPROX_SEED_COORDS[work.code];
+  if (!legacy) return work;
+  const seedWork = INITIAL_WORKS.find((sw) => sw.id === work.id || sw.code === work.code);
+  if (!seedWork || typeof seedWork.latitude !== 'number' || typeof seedWork.longitude !== 'number') return work;
+
+  const hasLegacyWrongCoords =
+    typeof work.latitude === 'number' &&
+    typeof work.longitude === 'number' &&
+    Math.abs(work.latitude - legacy.lat) < 0.00025 &&
+    Math.abs(work.longitude - legacy.lng) < 0.00025;
+
+  if (!hasLegacyWrongCoords) return work;
+
+  if (normalizeAddressPart(work.address) === normalizeAddressPart(seedWork.address)) {
+    return {
+      ...work,
+      latitude: seedWork.latitude,
+      longitude: seedWork.longitude,
+      postal_code:
+        !work.postal_code || (legacy.oldPostal && work.postal_code === legacy.oldPostal)
+          ? seedWork.postal_code
+          : work.postal_code,
+    };
+  }
+  return work;
+}
+
 const DataContext = createContext<DataContextType | undefined>(undefined);
 
 // Apontamentos oficiais de Out/2026 do Atrium Select (work-1) registrados em 24/11/2026 (50,32% acumulado, +4,10% sobre Set/2026)
@@ -304,14 +344,15 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const [works, setWorks] = useState<Work[]>(() => {
     const loaded = loadInitial('works', INITIAL_WORKS);
+    let merged = loaded;
     try {
       const customItem = localStorage.getItem('gestao_obras_custom_work_metadata');
       if (customItem) {
         const custom = JSON.parse(customItem);
-        return loaded.map(w => (w.id === 'work-1' || w.code === 'OBR-001') ? { ...w, ...custom } : w);
+        merged = loaded.map(w => (w.id === 'work-1' || w.code === 'OBR-001') ? { ...w, ...custom } : w);
       }
     } catch {}
-    return loaded;
+    return merged.map(healLegacyWorkCoords);
   });
 
   // Obra ativa global compartilhada entre todas as abas (persistida no navegador)
@@ -963,6 +1004,64 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
             return [...mergedExisting, ...brandNewFromDb];
           });
+
+          // Autocorreção de pinos no mapa: substitui coordenadas aproximadas antigas do seed
+          // (Atrium, Unique, Bela Vitta, etc.) pelas coordenadas reais exatas na rua do endereço cadastrado e persiste no Supabase.
+          result.works.forEach((remoteWork) => {
+            const legacy = LEGACY_APPROX_SEED_COORDS[remoteWork.code];
+            const seedWork = INITIAL_WORKS.find((sw) => sw.id === remoteWork.id || sw.code === remoteWork.code);
+            if (!legacy || !seedWork || !remoteWork.address) return;
+
+            const hasLegacyWrongCoords =
+              typeof remoteWork.latitude === 'number' &&
+              typeof remoteWork.longitude === 'number' &&
+              Math.abs(remoteWork.latitude - legacy.lat) < 0.00025 &&
+              Math.abs(remoteWork.longitude - legacy.lng) < 0.00025;
+
+            if (!hasLegacyWrongCoords) return;
+
+            const targetId = seedWork.id;
+            const matchesUpdatedSeedAddress =
+              normalizeAddressPart(remoteWork.address) === normalizeAddressPart(seedWork.address);
+
+            const applyHealedCoords = (lat: number, lng: number, postalCode?: string) => {
+              setWorks((prev) =>
+                prev.map((w) => {
+                  if (w.id !== targetId) return w;
+                  const updated: Work = {
+                    ...w,
+                    latitude: lat,
+                    longitude: lng,
+                    postal_code:
+                      postalCode && (!w.postal_code || (legacy.oldPostal && w.postal_code === legacy.oldPostal))
+                        ? postalCode
+                        : w.postal_code,
+                    updated_at: new Date().toISOString(),
+                  };
+                  if (isSupabaseConfigured() && supabase) {
+                    saveWorkToSupabase(updated).catch(console.warn);
+                  }
+                  return updated;
+                })
+              );
+            };
+
+            if (matchesUpdatedSeedAddress && typeof seedWork.latitude === 'number' && typeof seedWork.longitude === 'number') {
+              // Endereço coincide com o seed já verificado na rua exata: aplica instantaneamente sem depender de rede externa
+              applyHealedCoords(seedWork.latitude, seedWork.longitude, seedWork.postal_code);
+            } else {
+              // Endereço personalizado pelo usuário: geocodifica em tempo real e persiste
+              geocodeAddress({
+                address: remoteWork.address,
+                neighborhood: remoteWork.neighborhood,
+                city: remoteWork.city,
+                state: remoteWork.state,
+                postalCode: legacy.oldPostal && remoteWork.postal_code === legacy.oldPostal ? undefined : remoteWork.postal_code,
+              }).then((geo) => {
+                if (geo) applyHealedCoords(geo.lat, geo.lng, geo.postalCode);
+              }).catch(() => {});
+            }
+          });
         }
         if (result.incurredCosts.length > 0) {
           setIncurredCosts(prev => {
@@ -1369,6 +1468,32 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setWorks(prev => [newWork, ...prev]);
     addAuditLog('Criar Obra', 'works', newWork.id, `Obra ${newWork.name} (${newWork.code}) cadastrada`);
     saveWorkToSupabase(newWork).catch(console.warn);
+
+    if ((!Number.isFinite(newWork.latitude) || !Number.isFinite(newWork.longitude)) && (newWork.address || newWork.city)) {
+      geocodeAddress({
+        address: newWork.address,
+        neighborhood: newWork.neighborhood,
+        city: newWork.city,
+        state: newWork.state,
+        postalCode: newWork.postal_code,
+      }).then((geo) => {
+        if (!geo) return;
+        setWorks(prev => prev.map(w => {
+          if (w.id !== newWork.id) return w;
+          const patched: Work = {
+            ...w,
+            latitude: geo.lat,
+            longitude: geo.lng,
+            postal_code: w.postal_code || geo.postalCode,
+            neighborhood: w.neighborhood || geo.neighborhood,
+            updated_at: new Date().toISOString(),
+          };
+          saveWorkToSupabase(patched).catch(console.warn);
+          return patched;
+        }));
+      }).catch(() => {});
+    }
+
     return newWork;
   };
 
@@ -1377,14 +1502,59 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (sanitizedUpdates.progress_percent !== undefined && sanitizedUpdates.progress_percent > 100) {
       sanitizedUpdates.progress_percent = Number((sanitizedUpdates.progress_percent / 100).toFixed(2));
     }
+
+    let shouldBackgroundGeocode = false;
+    let workForGeocode: Work | undefined;
+
     setWorks(prev => {
+      const existingWork = prev.find(w => w.id === id);
       const next = prev.map(w => w.id === id ? { ...w, ...sanitizedUpdates, updated_at: new Date().toISOString() } : w);
       const updatedWork = next.find(w => w.id === id);
+
+      if (existingWork && updatedWork) {
+        const addressChanged = hasAddressChanged(existingWork, updatedWork);
+        const coordsChanged =
+          (sanitizedUpdates.latitude !== undefined && sanitizedUpdates.latitude !== existingWork.latitude) ||
+          (sanitizedUpdates.longitude !== undefined && sanitizedUpdates.longitude !== existingWork.longitude);
+        if (addressChanged && !coordsChanged) {
+          shouldBackgroundGeocode = true;
+          workForGeocode = updatedWork;
+        }
+      }
+
       if (updatedWork && isSupabaseConfigured() && supabase) {
         saveWorkToSupabase(updatedWork).catch(console.warn);
       }
       return next;
     });
+
+    if (shouldBackgroundGeocode && workForGeocode) {
+      const targetWork = workForGeocode;
+      geocodeAddress({
+        address: targetWork.address,
+        neighborhood: targetWork.neighborhood,
+        city: targetWork.city,
+        state: targetWork.state,
+        postalCode: targetWork.postal_code,
+      }).then((geo) => {
+        if (!geo) return;
+        setWorks(prev => prev.map(w => {
+          if (w.id !== id) return w;
+          const patched: Work = {
+            ...w,
+            latitude: geo.lat,
+            longitude: geo.lng,
+            postal_code: geo.postalCode || w.postal_code,
+            updated_at: new Date().toISOString(),
+          };
+          if (isSupabaseConfigured() && supabase) {
+            saveWorkToSupabase(patched).catch(console.warn);
+          }
+          return patched;
+        }));
+      }).catch(() => {});
+    }
+
     addAuditLog('Atualizar Obra', 'works', id, `Atualização dos dados da obra`);
 
     if (id === 'work-1') {

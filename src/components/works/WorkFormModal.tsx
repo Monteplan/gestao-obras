@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { Work, WorkStatus, UserProfile } from '../../types';
-import { X, Building2, MapPin, UserCheck } from 'lucide-react';
+import { X, Building2, MapPin, UserCheck, Search, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import { BRAZILIAN_STATES } from '../../lib/utils';
 import { INITIAL_PROFILES } from '../../lib/seed-data';
 import { useAuth } from '../../contexts/AuthContext';
+import { geocodeAddress, hasAddressChanged } from '../../lib/geocoding';
 
 interface WorkFormModalProps {
   isOpen: boolean;
@@ -49,9 +50,13 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
     name: '',
     client: '',
     address: '',
-    city: 'São Paulo',
-    state: 'SP',
-    city_state: 'São Paulo/SP',
+    neighborhood: '',
+    postal_code: '',
+    city: 'Fortaleza',
+    state: 'CE',
+    city_state: 'Fortaleza/CE',
+    latitude: '' as string | number,
+    longitude: '' as string | number,
     project_type: 'Residencial',
     manager_name: defaultManager,
     engineer_name: defaultEngineer,
@@ -64,18 +69,30 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
     labor_enabled: true,
     notes: '',
   });
+  const [geocoding, setGeocoding] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [geoFeedback, setGeoFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [coordsManuallyEdited, setCoordsManuallyEdited] = useState(false);
+  const [lastGeocodedSignature, setLastGeocodedSignature] = useState('');
 
   useEffect(() => {
+    setGeoFeedback(null);
+    setCoordsManuallyEdited(false);
+    setLastGeocodedSignature('');
     if (initialWork) {
       setFormData({
         code: initialWork.code,
         erp_code: initialWork.erp_code || '',
         name: initialWork.name,
         client: initialWork.client,
-        address: initialWork.address,
-        city: initialWork.city || initialWork.city_state?.split('/')[0] || 'São Paulo',
-        state: initialWork.state || initialWork.city_state?.split('/')[1] || 'SP',
-        city_state: initialWork.city_state,
+        address: initialWork.address || '',
+        neighborhood: initialWork.neighborhood || '',
+        postal_code: initialWork.postal_code || '',
+        city: initialWork.city || initialWork.city_state?.split('/')[0] || 'Fortaleza',
+        state: initialWork.state || initialWork.city_state?.split('/')[1] || 'CE',
+        city_state: initialWork.city_state || `${initialWork.city || 'Fortaleza'}/${initialWork.state || 'CE'}`,
+        latitude: initialWork.latitude ?? '',
+        longitude: initialWork.longitude ?? '',
         project_type: initialWork.project_type,
         manager_name: initialWork.manager_name,
         engineer_name: initialWork.engineer_name || initialWork.manager_name,
@@ -95,9 +112,13 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
         name: '',
         client: '',
         address: '',
-        city: 'São Paulo',
-        state: 'SP',
-        city_state: 'São Paulo/SP',
+        neighborhood: '',
+        postal_code: '',
+        city: 'Fortaleza',
+        state: 'CE',
+        city_state: 'Fortaleza/CE',
+        latitude: '',
+        longitude: '',
         project_type: 'Residencial Vertical',
         manager_name: defaultManager,
         engineer_name: defaultEngineer,
@@ -115,13 +136,108 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const currentAddressSignature = `${formData.address}|${formData.neighborhood}|${formData.city}|${formData.state}|${formData.postal_code}`.trim().toLowerCase();
+
+  const handleGeocodeCurrentAddress = async () => {
+    if (!formData.address.trim() && !formData.city.trim()) {
+      setGeoFeedback({ type: 'error', text: 'Informe ao menos o endereço e a cidade para localizar no mapa.' });
+      return;
+    }
+    setGeocoding(true);
+    setGeoFeedback(null);
+    try {
+      const res = await geocodeAddress({
+        address: formData.address,
+        neighborhood: formData.neighborhood,
+        city: formData.city,
+        state: formData.state,
+        postalCode: formData.postal_code,
+      });
+      if (res) {
+        setFormData((prev) => ({
+          ...prev,
+          latitude: res.lat,
+          longitude: res.lng,
+          postal_code: res.postalCode && (!prev.postal_code || prev.postal_code === initialWork?.postal_code)
+            ? res.postalCode
+            : prev.postal_code,
+          neighborhood: !prev.neighborhood && res.neighborhood ? res.neighborhood : prev.neighborhood,
+        }));
+        setLastGeocodedSignature(currentAddressSignature);
+        setCoordsManuallyEdited(false);
+        setGeoFeedback({
+          type: 'success',
+          text: `Localizado: ${res.matchedAddress || `${res.lat}, ${res.lng}`} (${res.lat.toFixed(5)}, ${res.lng.toFixed(5)})`,
+        });
+      } else {
+        setGeoFeedback({
+          type: 'error',
+          text: 'Endereço não localizado automaticamente. Confira o nome da rua/número ou informe Latitude/Longitude manualmente.',
+        });
+      }
+    } finally {
+      setGeocoding(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onSave({
-      ...formData,
-      organization_id: 'org-1',
-    });
-    onClose();
+    setSaving(true);
+    try {
+      let finalLat = formData.latitude !== '' && formData.latitude !== null ? Number(formData.latitude) : undefined;
+      let finalLng = formData.longitude !== '' && formData.longitude !== null ? Number(formData.longitude) : undefined;
+      let finalPostalCode = formData.postal_code;
+      let finalNeighborhood = formData.neighborhood;
+
+      const addressModified = initialWork
+        ? hasAddressChanged(initialWork, {
+            address: formData.address,
+            neighborhood: formData.neighborhood,
+            city: formData.city,
+            state: formData.state,
+            postal_code: formData.postal_code,
+          })
+        : true;
+
+      const needsAutoGeocode =
+        !coordsManuallyEdited &&
+        lastGeocodedSignature !== currentAddressSignature &&
+        (addressModified || !Number.isFinite(finalLat) || !Number.isFinite(finalLng));
+
+      if (needsAutoGeocode && (formData.address.trim() || formData.city.trim())) {
+        const res = await geocodeAddress({
+          address: formData.address,
+          neighborhood: formData.neighborhood,
+          city: formData.city,
+          state: formData.state,
+          postalCode: formData.postal_code,
+        });
+        if (res) {
+          finalLat = res.lat;
+          finalLng = res.lng;
+          if (res.postalCode && (!finalPostalCode || finalPostalCode === initialWork?.postal_code)) {
+            finalPostalCode = res.postalCode;
+          }
+          if (!finalNeighborhood && res.neighborhood) {
+            finalNeighborhood = res.neighborhood;
+          }
+        }
+      }
+
+      onSave({
+        ...formData,
+        neighborhood: finalNeighborhood,
+        postal_code: finalPostalCode,
+        city_state: `${formData.city.trim()}/${formData.state}`,
+        city: formData.city.trim(),
+        latitude: Number.isFinite(finalLat) ? finalLat : undefined,
+        longitude: Number.isFinite(finalLng) ? finalLng : undefined,
+        organization_id: 'org-1',
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -250,19 +366,52 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
 
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div className="md:col-span-2">
-              <label className="block text-slate-300 font-semibold mb-1">Endereço da Obra</label>
+              <label className="block text-slate-700 dark:text-slate-300 font-semibold mb-1">Endereço da Obra</label>
               <input
                 type="text"
                 value={formData.address}
-                onChange={(e) => setFormData({ ...formData, address: e.target.value })}
+                onChange={(e) => {
+                  setFormData({ ...formData, address: e.target.value });
+                  setGeoFeedback(null);
+                }}
                 className="w-full px-3 py-2 rounded-xl glass-input"
-                placeholder="Ex: Av. Paulista, 1000"
+                placeholder="Ex: R. Silva Paulet, 30"
               />
             </div>
 
             <div>
-              <label className="block text-slate-300 font-semibold mb-1 flex items-center space-x-1">
-                <MapPin className="w-3.5 h-3.5 text-[#38bdf8]" />
+              <label className="block text-slate-700 dark:text-slate-300 font-semibold mb-1">Bairro</label>
+              <input
+                type="text"
+                value={formData.neighborhood}
+                onChange={(e) => {
+                  setFormData({ ...formData, neighborhood: e.target.value });
+                  setGeoFeedback(null);
+                }}
+                className="w-full px-3 py-2 rounded-xl glass-input"
+                placeholder="Ex: Meireles"
+              />
+            </div>
+
+            <div>
+              <label className="block text-slate-700 dark:text-slate-300 font-semibold mb-1">CEP</label>
+              <input
+                type="text"
+                value={formData.postal_code}
+                onChange={(e) => {
+                  setFormData({ ...formData, postal_code: e.target.value });
+                  setGeoFeedback(null);
+                }}
+                className="w-full px-3 py-2 rounded-xl glass-input font-mono"
+                placeholder="Ex: 60120-020"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div>
+              <label className="block text-slate-700 dark:text-slate-300 font-semibold mb-1 flex items-center space-x-1">
+                <MapPin className="w-3.5 h-3.5 text-[#004171] dark:text-[#38bdf8]" />
                 <span>Estado (UF) *</span>
               </label>
               <select
@@ -275,11 +424,12 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
                     state: newState,
                     city_state: `${formData.city}/${newState}`,
                   });
+                  setGeoFeedback(null);
                 }}
-                className="w-full px-3 py-2 rounded-xl glass-input bg-[#081d2c] text-white cursor-pointer"
+                className="w-full px-3 py-2 rounded-xl glass-input bg-white dark:bg-[#081d2c] text-slate-900 dark:text-white cursor-pointer"
               >
                 {BRAZILIAN_STATES.map((st) => (
-                  <option key={st.uf} value={st.uf} className="bg-[#081d2c]">
+                  <option key={st.uf} value={st.uf} className="bg-white dark:bg-[#081d2c] text-slate-900 dark:text-white">
                     {st.uf} - {st.name}
                   </option>
                 ))}
@@ -287,7 +437,7 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-slate-300 font-semibold mb-1">Cidade *</label>
+              <label className="block text-slate-700 dark:text-slate-300 font-semibold mb-1">Cidade *</label>
               <input
                 type="text"
                 required
@@ -299,11 +449,85 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
                     city: newCity,
                     city_state: `${newCity}/${formData.state}`,
                   });
+                  setGeoFeedback(null);
                 }}
                 className="w-full px-3 py-2 rounded-xl glass-input"
-                placeholder="Ex: São Paulo"
+                placeholder="Ex: Fortaleza"
               />
             </div>
+
+            <div>
+              <label className="block text-slate-700 dark:text-slate-300 font-semibold mb-1">Latitude (Mapa)</label>
+              <input
+                type="number"
+                step="any"
+                value={formData.latitude}
+                onChange={(e) => {
+                  setFormData({ ...formData, latitude: e.target.value });
+                  setCoordsManuallyEdited(true);
+                }}
+                className="w-full px-3 py-2 rounded-xl glass-input font-mono text-[11px]"
+                placeholder="-3.725364"
+              />
+            </div>
+
+            <div>
+              <label className="block text-slate-700 dark:text-slate-300 font-semibold mb-1">Longitude (Mapa)</label>
+              <input
+                type="number"
+                step="any"
+                value={formData.longitude}
+                onChange={(e) => {
+                  setFormData({ ...formData, longitude: e.target.value });
+                  setCoordsManuallyEdited(true);
+                }}
+                className="w-full px-3 py-2 rounded-xl glass-input font-mono text-[11px]"
+                placeholder="-38.502543"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-sky-50/70 dark:bg-slate-900/70 border border-sky-200/80 dark:border-slate-800">
+            <div className="flex-1 min-w-[200px]">
+              {geoFeedback ? (
+                <div
+                  className={`flex items-center gap-1.5 text-[11px] font-medium ${
+                    geoFeedback.type === 'success'
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {geoFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{geoFeedback.text}</span>
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Ao alterar o endereço e salvar, a posição do pino no mapa é atualizada automaticamente.
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={geocoding || saving}
+              onClick={handleGeocodeCurrentAddress}
+              className="px-3 py-1.5 rounded-lg bg-[#004171] hover:bg-[#025794] disabled:opacity-60 text-white text-[11px] font-semibold flex items-center gap-1.5 transition-colors shrink-0"
+            >
+              {geocoding ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Localizando...</span>
+                </>
+              ) : (
+                <>
+                  <Search className="w-3.5 h-3.5" />
+                  <span>Localizar no Mapa</span>
+                </>
+              )}
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -419,9 +643,17 @@ export const WorkFormModal: React.FC<WorkFormModalProps> = ({
             </button>
             <button
               type="submit"
-              className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold shadow-lg shadow-blue-600/30"
+              disabled={saving || geocoding}
+              className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-bold shadow-lg shadow-blue-600/30 flex items-center gap-1.5"
             >
-              Salvar Obra
+              {saving ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Atualizando mapa e salvando...</span>
+                </>
+              ) : (
+                <span>Salvar Obra</span>
+              )}
             </button>
           </div>
         </form>

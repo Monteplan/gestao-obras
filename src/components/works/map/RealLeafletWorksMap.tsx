@@ -83,17 +83,21 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
     return works.filter((w) => w.state === selectedState);
   }, [works, selectedState]);
 
-  // Cidades do Estado com Obras
+  // Cidades do Estado com Obras (normalizado para evitar divergência de caixa/espaços)
   const stateCitiesWithWorks = React.useMemo(() => {
-    const map: Record<string, { count: number; works: Work[]; totalValue: number; avgProgress: number }> = {};
+    const map: Record<string, { displayName: string; count: number; works: Work[]; totalValue: number; avgProgress: number }> = {};
     stateWorks.forEach((w) => {
-      if (!map[w.city]) {
-        map[w.city] = { count: 0, works: [], totalValue: 0, avgProgress: 0 };
+      const cleanCity = (w.city || '').trim();
+      if (!cleanCity) return;
+      const existingKey = Object.keys(map).find((k) => k.toLowerCase() === cleanCity.toLowerCase());
+      const key = existingKey || cleanCity;
+      if (!map[key]) {
+        map[key] = { displayName: cleanCity, count: 0, works: [], totalValue: 0, avgProgress: 0 };
       }
-      map[w.city].count += 1;
-      map[w.city].works.push(w);
-      map[w.city].totalValue += w.contract_value || 0;
-      map[w.city].avgProgress += w.progress_percent || 0;
+      map[key].count += 1;
+      map[key].works.push(w);
+      map[key].totalValue += w.contract_value || 0;
+      map[key].avgProgress += w.progress_percent || 0;
     });
 
     Object.keys(map).forEach((c) => {
@@ -106,10 +110,16 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
   // Obras da Cidade Selecionada
   const cityWorks = React.useMemo(() => {
     if (!selectedCity || !selectedState) return [];
+    const targetCity = selectedCity.trim().toLowerCase();
     return works.filter(
-      (w) => w.city.toLowerCase() === selectedCity.toLowerCase() && w.state === selectedState
+      (w) => (w.city || '').trim().toLowerCase() === targetCity && w.state === selectedState
     );
   }, [works, selectedCity, selectedState]);
+
+  const activeModalWork = React.useMemo(
+    () => (modalWork ? works.find((w) => w.id === modalWork.id) || modalWork : null),
+    [modalWork, works]
+  );
 
   // Inicialização do Leaflet Map
   useEffect(() => {
@@ -264,16 +274,38 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
         }).addTo(layerGroup);
       }
 
-      // Cidades do Estado
+      // Cidades do Estado (inclui cidades conhecidas + quaisquer outras cidades com obras cadastradas)
+      const renderedCities = new Set<string>();
+      const cityEntriesToRender: Array<{ cityName: string; center: [number, number] }> = [];
+
       Object.entries(REAL_CITIES).forEach(([cityName, cityGeo]) => {
         if (cityGeo.uf !== selectedState) return;
+        renderedCities.add(cityName.toLowerCase());
+        cityEntriesToRender.push({ cityName, center: cityGeo.center });
+      });
 
-        const cityStats = stateCitiesWithWorks[cityName];
+      Object.entries(stateCitiesWithWorks).forEach(([cityName, stats]) => {
+        if (renderedCities.has(cityName.toLowerCase())) return;
+        const validCoords = stats.works.filter(
+          (w) => typeof w.latitude === 'number' && typeof w.longitude === 'number'
+        );
+        if (validCoords.length > 0) {
+          const avgLat = validCoords.reduce((acc, w) => acc + (w.latitude || 0), 0) / validCoords.length;
+          const avgLng = validCoords.reduce((acc, w) => acc + (w.longitude || 0), 0) / validCoords.length;
+          cityEntriesToRender.push({ cityName, center: [avgLat, avgLng] });
+        }
+      });
+
+      cityEntriesToRender.forEach(({ cityName, center }) => {
+        const matchedKey = Object.keys(stateCitiesWithWorks).find(
+          (k) => k.toLowerCase() === cityName.toLowerCase()
+        );
+        const cityStats = matchedKey ? stateCitiesWithWorks[matchedKey] : undefined;
         const hasWorks = Boolean(cityStats && cityStats.count > 0);
 
         if (!hasWorks) {
           // Cidade sem obras: apenas delimitador sutil de referência (círculo pontilhado)
-          L.circle(cityGeo.center, {
+          L.circle(center, {
             radius: 9000,
             color: '#334155',
             weight: 1,
@@ -285,7 +317,7 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
         }
 
         // Cidade COM OBRAS: Destaque, perímetro e pino de clique
-        L.circle(cityGeo.center, {
+        L.circle(center, {
           radius: 12000,
           color: '#0ea5e9',
           weight: 2,
@@ -300,7 +332,7 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
             </div>
             <div class="mt-1 px-2.5 py-1 rounded-md border border-cyan-400 shadow-xl flex items-center gap-1.5" style="background-color: #003358 !important; color: #ffffff !important;">
               <span style="color: #ffffff !important; font-weight: 700; font-size: 11px; text-shadow: 0 1px 2px rgba(0,0,0,0.6);">${cityName}</span>
-              <span style="background-color: #38bdf8 !important; color: #020617 !important; font-weight: 900; font-size: 10px; line-height: 1;" class="px-1.5 py-0.5 rounded-full">${cityStats.count}</span>
+              <span style="background-color: #38bdf8 !important; color: #020617 !important; font-weight: 900; font-size: 10px; line-height: 1;" class="px-1.5 py-0.5 rounded-full">${cityStats!.count}</span>
             </div>
             <span class="absolute -inset-1 rounded-full bg-cyan-400 opacity-50 animate-ping pointer-events-none"></span>
           </div>
@@ -313,7 +345,7 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
           iconAnchor: [45, 25],
         });
 
-        const cityMarker = L.marker(cityGeo.center, { icon: cityIcon });
+        const cityMarker = L.marker(center, { icon: cityIcon });
         cityMarker.on('click', () => handleSelectCity(cityName));
         cityMarker.addTo(layerGroup);
       });
@@ -417,10 +449,36 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
       onFilterChange({ state: selectedState, city: cityName });
     }
 
-    const cityGeo = REAL_CITIES[cityName];
+    const exactCityKey = Object.keys(REAL_CITIES).find(
+      (k) => k.toLowerCase() === cityName.trim().toLowerCase()
+    );
+    const cityGeo = exactCityKey ? REAL_CITIES[exactCityKey] : undefined;
     if (mapInstanceRef.current && cityGeo) {
       mapInstanceRef.current.flyTo(cityGeo.center, cityGeo.zoom, {
         duration: 1.5,
+        easeLinearity: 0.25,
+      });
+    } else if (mapInstanceRef.current) {
+      const targetWorks = works.filter(
+        (w) =>
+          (w.city || '').trim().toLowerCase() === cityName.trim().toLowerCase() &&
+          typeof w.latitude === 'number' &&
+          typeof w.longitude === 'number'
+      );
+      if (targetWorks.length > 0) {
+        mapInstanceRef.current.flyTo([targetWorks[0].latitude!, targetWorks[0].longitude!], 13, {
+          duration: 1.5,
+          easeLinearity: 0.25,
+        });
+      }
+    }
+  };
+
+  const handleFocusWorkOnMap = (work: Work, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (mapInstanceRef.current && typeof work.latitude === 'number' && typeof work.longitude === 'number') {
+      mapInstanceRef.current.flyTo([work.latitude, work.longitude], 17, {
+        duration: 1.0,
         easeLinearity: 0.25,
       });
     }
@@ -894,6 +952,14 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
 
                           <div className="flex items-center gap-2">
                             <button
+                              onClick={(e) => handleFocusWorkOnMap(work, e)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-sky-100 text-[#004171] dark:bg-slate-800 dark:hover:bg-cyan-500/20 dark:text-cyan-300 text-xs font-semibold border border-slate-200 dark:border-slate-700 transition-colors flex items-center gap-1"
+                              title="Centralizar pino da obra no mapa"
+                            >
+                              <MapPin className="w-3 h-3" />
+                              <span>Ver Pino</span>
+                            </button>
+                            <button
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setModalWork(work);
@@ -925,9 +991,9 @@ export const RealLeafletWorksMap: React.FC<RealLeafletWorksMapProps> = ({
       </div>
 
       {/* Individual Work Card Modal */}
-      {modalWork && (
+      {activeModalWork && (
         <WorkQuickCardModal
-          work={modalWork}
+          work={activeModalWork}
           onClose={() => setModalWork(null)}
           onNavigateToDetail={onNavigateToWorkDetail}
         />
