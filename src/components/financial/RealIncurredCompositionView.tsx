@@ -3,6 +3,7 @@ import {
   ATRIUM_REAL_TOTALS,
   ATRIUM_CONSOLIDATED_ACCOUNTS,
   ConsolidatedRealAccount,
+  findDeParaRule,
 } from '../../lib/atrium-real-data';
 import { useData } from '../../contexts/DataContext';
 import { formatBRL } from '../../lib/utils';
@@ -25,36 +26,110 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
   workId = 'work-1',
   workName = 'Atrium Select',
 }) => {
-  const { incurredCosts } = useData();
+  const { incurredCosts, customDeParaRules } = useData();
   const [activeTab, setActiveTab] = useState<'resumo' | 'obra' | 'extra_obra'>('resumo');
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedFilter, setSelectedFilter] = useState<'todos' | 'obra' | 'extra'>('todos');
+  const isAtrium = !workId || workId === 'work-1';
 
   const workCosts = useMemo(
     () =>
       incurredCosts.filter((c) =>
-        workId === 'work-1' ? !c.work_id || c.work_id === 'work-1' : c.work_id === workId
+        isAtrium ? !c.work_id || c.work_id === 'work-1' : c.work_id === workId
       ),
-    [incurredCosts, workId]
+    [incurredCosts, workId, isAtrium]
   );
 
-  const totalIncurredFromState = useMemo(() => {
-    if (workId === 'work-1' && workCosts.length === 0) return ATRIUM_REAL_TOTALS.totalGeral;
-    return workCosts.reduce((acc, c) => acc + (c.net_value || c.gross_value || 0), 0);
-  }, [workCosts, workId]);
+  // Consolida as contas exclusivamente a partir dos lançamentos ERP da obra selecionada
+  // (somente o Atrium usa o fallback estático ATRIUM_CONSOLIDATED_ACCOUNTS quando sem lançamentos em memória)
+  const { consolidatedAccounts, totals } = useMemo(() => {
+    if (isAtrium && workCosts.length === 0) {
+      return {
+        consolidatedAccounts: ATRIUM_CONSOLIDATED_ACCOUNTS,
+        totals: ATRIUM_REAL_TOTALS,
+      };
+    }
 
-  // Segregated list of consolidated accounts
+    if (isAtrium) {
+      const totalState = workCosts.reduce((acc, c) => acc + (c.net_value || c.gross_value || 0), 0);
+      return {
+        consolidatedAccounts: ATRIUM_CONSOLIDATED_ACCOUNTS,
+        totals: {
+          ...ATRIUM_REAL_TOTALS,
+          totalGeral: totalState > 0 ? totalState : ATRIUM_REAL_TOTALS.totalGeral,
+          countGeral: workCosts.length > 0 ? workCosts.length : 5635,
+        },
+      };
+    }
+
+    const byAdjusted = new Map<string, ConsolidatedRealAccount>();
+    let totalGeral = 0;
+    let totalObra = 0;
+    let totalExtraObra = 0;
+    let countObra = 0;
+    let countExtraObra = 0;
+
+    workCosts.forEach((c) => {
+      const rawAcc = (c.erp_account_code || c.description || 'SEM CLASSIFICAÇÃO').trim();
+      const rule = findDeParaRule(rawAcc, customDeParaRules);
+      const adjustedAccount = rule ? rule.adjustedAccount : rawAcc;
+      const isObra = rule ? rule.isObra : true;
+      const budgetStage = rule?.budgetStage || null;
+      const val = Number(c.net_value || c.gross_value || 0);
+
+      totalGeral += val;
+      if (isObra) {
+        totalObra += val;
+        countObra++;
+      } else {
+        totalExtraObra += val;
+        countExtraObra++;
+      }
+
+      const existing = byAdjusted.get(adjustedAccount);
+      if (existing) {
+        existing.totalAmount += val;
+        existing.count += 1;
+        if (!existing.originalAccounts.includes(rawAcc)) {
+          existing.originalAccounts.push(rawAcc);
+        }
+      } else {
+        byAdjusted.set(adjustedAccount, {
+          adjustedAccount,
+          isObra,
+          budgetStage,
+          totalAmount: val,
+          count: 1,
+          originalAccounts: [rawAcc],
+        });
+      }
+    });
+
+    const accounts = Array.from(byAdjusted.values()).sort((a, b) => b.totalAmount - a.totalAmount);
+    return {
+      consolidatedAccounts: accounts,
+      totals: {
+        totalGeral,
+        totalObra,
+        totalExtraObra,
+        countGeral: workCosts.length,
+        countObra,
+        countExtraObra,
+      },
+    };
+  }, [isAtrium, workCosts, customDeParaRules]);
+
   const obraAccounts = useMemo(
-    () => ATRIUM_CONSOLIDATED_ACCOUNTS.filter((a) => a.isObra),
-    []
+    () => consolidatedAccounts.filter((a) => a.isObra),
+    [consolidatedAccounts]
   );
   const extraObraAccounts = useMemo(
-    () => ATRIUM_CONSOLIDATED_ACCOUNTS.filter((a) => !a.isObra),
-    []
+    () => consolidatedAccounts.filter((a) => !a.isObra),
+    [consolidatedAccounts]
   );
 
   const filteredAccounts = useMemo(() => {
-    return ATRIUM_CONSOLIDATED_ACCOUNTS.filter((acc) => {
+    return consolidatedAccounts.filter((acc) => {
       if (selectedFilter === 'obra' && !acc.isObra) return false;
       if (selectedFilter === 'extra' && acc.isObra) return false;
       if (!searchTerm) return true;
@@ -65,7 +140,7 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
       const matchOrig = acc.originalAccounts.some((o) => o.toLowerCase().includes(term));
       return matchAccount || matchStage || matchOrig;
     });
-  }, [selectedFilter, searchTerm]);
+  }, [consolidatedAccounts, selectedFilter, searchTerm]);
 
   const handleDownloadExcel = () => {
     // Direct link to the generated Excel file in public/downloads
@@ -89,7 +164,11 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
               </span>
               <span className="text-xs text-slate-500">•</span>
               <span className="text-xs text-slate-400">
-                Arquivo: <code>T:\ANÁLISES (TIAGO E TANIA)\Orçamentos\Atrium\...</code>
+                {isAtrium ? (
+                  <>Arquivo: <code>T:\ANÁLISES (TIAGO E TANIA)\Orçamentos\Atrium\...</code></>
+                ) : (
+                  <>Obra: <strong className="text-slate-700 dark:text-slate-200">{workName}</strong> (exclusivo Relatório Financeiro ERP)</>
+                )}
               </span>
             </div>
             <h3 className="text-xl font-black text-slate-900 dark:text-white tracking-tight">
@@ -102,15 +181,17 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-            <button
-              onClick={handleDownloadExcel}
-              className="px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-lg shadow-emerald-600/25 transition-all flex items-center justify-center space-x-2"
-            >
-              <Download className="w-4 h-4" />
-              <span>Baixar Planilha Excel Gerada (.xlsx)</span>
-            </button>
-          </div>
+          {isAtrium && (
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <button
+                onClick={handleDownloadExcel}
+                className="px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-lg shadow-emerald-600/25 transition-all flex items-center justify-center space-x-2"
+              >
+                <Download className="w-4 h-4" />
+                <span>Baixar Planilha Excel Gerada (.xlsx)</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -122,15 +203,19 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
             Total Geral Realizado Incorrido (ERP)
           </span>
           <div className="text-2xl font-black text-slate-900 dark:text-white mt-1">
-            {formatBRL(incurredCosts.length > 0 ? totalIncurredFromState : ATRIUM_REAL_TOTALS.totalGeral)}
+            {formatBRL(totals.totalGeral)}
           </div>
           <div className="flex items-center justify-between text-xs text-slate-500 mt-2 pt-2 border-t border-slate-200 dark:border-slate-800">
             <span>
-              {incurredCosts.length > 0
-                ? `${incurredCosts.length.toLocaleString('pt-BR')} custos e despesas importadas`
-                : '5.635 lançamentos contábeis'}
+              {workCosts.length > 0
+                ? `${workCosts.length.toLocaleString('pt-BR')} lançamentos importados do ERP`
+                : isAtrium
+                ? '5.635 lançamentos contábeis'
+                : '0 lançamentos ERP importados'}
             </span>
-            <span className="font-bold text-slate-700 dark:text-slate-300">100% da base</span>
+            <span className="font-bold text-slate-700 dark:text-slate-300">
+              {totals.totalGeral > 0 ? '100% da base' : '0%'}
+            </span>
           </div>
         </div>
 
@@ -141,12 +226,12 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
             <span>1. Realizado Incorrido da Obra (Etapas Vinculadas)</span>
           </span>
           <div className="text-2xl font-black text-sky-600 dark:text-sky-400 mt-1">
-            {formatBRL(ATRIUM_REAL_TOTALS.totalObra)}
+            {formatBRL(totals.totalObra)}
           </div>
           <div className="flex items-center justify-between text-xs text-sky-700 dark:text-sky-300 mt-2 pt-2 border-t border-sky-200 dark:border-sky-800/40">
-            <span>{ATRIUM_REAL_TOTALS.countObra.toLocaleString('pt-BR')} registros vinculados</span>
+            <span>{totals.countObra.toLocaleString('pt-BR')} registros vinculados</span>
             <span className="font-bold">
-              {((ATRIUM_REAL_TOTALS.totalObra / ATRIUM_REAL_TOTALS.totalGeral) * 100).toFixed(1)}% do ERP
+              {totals.totalGeral > 0 ? ((totals.totalObra / totals.totalGeral) * 100).toFixed(1) : '0.0'}% do ERP
             </span>
           </div>
         </div>
@@ -158,12 +243,12 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
             <span>2. Realizado Incorrido Extra Obra (Demais Custos/Desp.)</span>
           </span>
           <div className="text-2xl font-black text-purple-600 dark:text-purple-400 mt-1">
-            {formatBRL(ATRIUM_REAL_TOTALS.totalExtraObra)}
+            {formatBRL(totals.totalExtraObra)}
           </div>
           <div className="flex items-center justify-between text-xs text-purple-700 dark:text-purple-300 mt-2 pt-2 border-t border-purple-200 dark:border-purple-800/40">
-            <span>{ATRIUM_REAL_TOTALS.countExtraObra.toLocaleString('pt-BR')} registros corporativos</span>
+            <span>{totals.countExtraObra.toLocaleString('pt-BR')} registros corporativos</span>
             <span className="font-bold">
-              {((ATRIUM_REAL_TOTALS.totalExtraObra / ATRIUM_REAL_TOTALS.totalGeral) * 100).toFixed(1)}% do ERP
+              {totals.totalGeral > 0 ? ((totals.totalExtraObra / totals.totalGeral) * 100).toFixed(1) : '0.0'}% do ERP
             </span>
           </div>
         </div>
@@ -183,7 +268,7 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
                 : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800'
             }`}
           >
-            Todas as Contas ({ATRIUM_CONSOLIDATED_ACCOUNTS.length})
+            Todas as Contas ({consolidatedAccounts.length})
           </button>
           <button
             onClick={() => {
@@ -242,61 +327,75 @@ export const RealIncurredCompositionView: React.FC<{ workId?: string; workName?:
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 text-[11px]">
-            {filteredAccounts.map((acc, index) => {
-              const baseGroupTotal = acc.isObra
-                ? ATRIUM_REAL_TOTALS.totalObra
-                : ATRIUM_REAL_TOTALS.totalExtraObra;
-              const pctOfGroup = baseGroupTotal > 0 ? (acc.totalAmount / baseGroupTotal) * 100 : 0;
+            {filteredAccounts.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="p-8 text-center text-slate-500 dark:text-slate-400">
+                  <FileSpreadsheet className="w-8 h-8 mx-auto mb-2 text-slate-300 dark:text-slate-600" />
+                  <p className="font-semibold text-slate-700 dark:text-slate-300">
+                    Nenhum lançamento financeiro ERP importado para {workName}.
+                  </p>
+                  <p className="text-[11px] mt-1">
+                    O realizado financeiro (Obra e Extra Obra) é composto exclusivamente a partir da importação do Relatório Financeiro do ERP.
+                  </p>
+                </td>
+              </tr>
+            ) : (
+              filteredAccounts.map((acc, index) => {
+                const baseGroupTotal = acc.isObra
+                  ? totals.totalObra
+                  : totals.totalExtraObra;
+                const pctOfGroup = baseGroupTotal > 0 ? (acc.totalAmount / baseGroupTotal) * 100 : 0;
 
-              return (
-                <tr
-                  key={acc.adjustedAccount}
-                  className="hover:bg-slate-50 dark:hover:bg-slate-800/30 transition-colors"
-                >
-                  <td className="p-3 text-center font-mono text-slate-400 text-[10px]">
-                    {index + 1}
-                  </td>
-                  <td className="p-3 font-bold text-slate-900 dark:text-white">
-                    <div>{acc.adjustedAccount}</div>
-                    <span className="text-[10px] text-slate-400 font-normal">
-                      Mapeia {acc.originalAccounts.length} conta(s) do ERP
-                    </span>
-                  </td>
-                  <td className="p-3">
-                    {acc.budgetStage ? (
-                      <span className="inline-flex items-center space-x-1.5 px-2 py-0.5 rounded-lg bg-sky-100 dark:bg-sky-950/60 text-[#004171] dark:text-sky-300 border border-sky-200 dark:border-sky-800/50 font-bold text-[10px]">
-                        <Layers className="w-3 h-3" />
-                        <span>{acc.budgetStage}</span>
+                return (
+                  <tr
+                    key={acc.adjustedAccount}
+                    className="hover:bg-slate-50 dark:hover:bg-slate-800/30 transition-colors"
+                  >
+                    <td className="p-3 text-center font-mono text-slate-400 text-[10px]">
+                      {index + 1}
+                    </td>
+                    <td className="p-3 font-bold text-slate-900 dark:text-white">
+                      <div>{acc.adjustedAccount}</div>
+                      <span className="text-[10px] text-slate-400 font-normal">
+                        Mapeia {acc.originalAccounts.length} conta(s) do ERP
                       </span>
-                    ) : (
-                      <span className="text-slate-400 italic text-[10px]">
-                        Sem etapa vinculada (Demais custos / despesas)
-                      </span>
-                    )}
-                  </td>
-                  <td className="p-3 text-center">
-                    {acc.isObra ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800 border border-sky-200 dark:bg-sky-900/40 dark:text-sky-300 dark:border-sky-800/50">
-                        Custo da Obra
-                      </span>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200 dark:bg-purple-900/40 dark:text-purple-300 dark:border-purple-800/50">
-                        Extra Obra
-                      </span>
-                    )}
-                  </td>
-                  <td className="p-3 text-center font-mono text-slate-600 dark:text-slate-300">
-                    {acc.count.toLocaleString('pt-BR')}
-                  </td>
-                  <td className="p-3 text-right font-mono font-bold text-slate-900 dark:text-white text-xs">
-                    {formatBRL(acc.totalAmount)}
-                  </td>
-                  <td className="p-3 text-right font-mono text-slate-500">
-                    {pctOfGroup.toFixed(1)}%
-                  </td>
-                </tr>
-              );
-            })}
+                    </td>
+                    <td className="p-3">
+                      {acc.budgetStage ? (
+                        <span className="inline-flex items-center space-x-1.5 px-2 py-0.5 rounded-lg bg-sky-100 dark:bg-sky-950/60 text-[#004171] dark:text-sky-300 border border-sky-200 dark:border-sky-800/50 font-bold text-[10px]">
+                          <Layers className="w-3 h-3" />
+                          <span>{acc.budgetStage}</span>
+                        </span>
+                      ) : (
+                        <span className="text-slate-400 italic text-[10px]">
+                          Sem etapa vinculada (Demais custos / despesas)
+                        </span>
+                      )}
+                    </td>
+                    <td className="p-3 text-center">
+                      {acc.isObra ? (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800 border border-sky-200 dark:bg-sky-900/40 dark:text-sky-300 dark:border-sky-800/50">
+                          Custo da Obra
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200 dark:bg-purple-900/40 dark:text-purple-300 dark:border-purple-800/50">
+                          Extra Obra
+                        </span>
+                      )}
+                    </td>
+                    <td className="p-3 text-center font-mono text-slate-600 dark:text-slate-300">
+                      {acc.count.toLocaleString('pt-BR')}
+                    </td>
+                    <td className="p-3 text-right font-mono font-bold text-slate-900 dark:text-white text-xs">
+                      {formatBRL(acc.totalAmount)}
+                    </td>
+                    <td className="p-3 text-right font-mono text-slate-500">
+                      {pctOfGroup.toFixed(1)}%
+                    </td>
+                  </tr>
+                );
+              })
+            )}
           </tbody>
           <tfoot className="bg-slate-100 dark:bg-slate-900/90 font-bold border-t border-slate-300 dark:border-slate-700">
             <tr>

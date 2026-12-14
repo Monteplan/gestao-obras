@@ -545,12 +545,20 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [receipts, setReceipts] = useState<Receipt[]>(() => loadInitial('receipts', INITIAL_RECEIPTS));
   const [incurredCosts, setIncurredCosts] = useState<IncurredCost[]>(() => {
     const loaded = loadInitial('incurred_costs', INITIAL_INCURRED_COSTS);
-    if (Array.isArray(loaded) && loaded.length < INITIAL_INCURRED_COSTS.length) {
+    const cleaned = Array.isArray(loaded)
+      ? loaded.filter((c) => !(c.id === 'cost-4' && c.source_batch_id === 'batch-demo-2'))
+      : INITIAL_INCURRED_COSTS;
+    if (cleaned.length < INITIAL_INCURRED_COSTS.length) {
       return INITIAL_INCURRED_COSTS;
     }
-    return loaded;
+    return cleaned;
   });
-  const [revenues, setRevenues] = useState<Revenue[]>(() => loadInitial('revenues', INITIAL_REVENUES));
+  const [revenues, setRevenues] = useState<Revenue[]>(() => {
+    const loaded = loadInitial('revenues', INITIAL_REVENUES);
+    return Array.isArray(loaded)
+      ? loaded.filter((r) => !(r.id === 'rev-4' && r.external_id === 'ERP-REC-201'))
+      : INITIAL_REVENUES;
+  });
   const [laborPeople, setLaborPeople] = useState<LaborPerson[]>(() => loadInitial('labor_people', INITIAL_LABOR_PEOPLE));
   const [laborEntries, setLaborEntries] = useState<LaborEntry[]>(() => loadInitial('labor_entries', INITIAL_LABOR_ENTRIES));
   const [importBatches, setImportBatches] = useState<ErpImportBatch[]>(() => loadInitial('import_batches', INITIAL_IMPORT_BATCHES));

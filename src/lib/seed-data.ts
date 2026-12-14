@@ -935,28 +935,9 @@ export const INITIAL_RECEIPTS: Receipt[] = [
 ];
 
 export const INITIAL_INCURRED_COSTS: IncurredCost[] = [
-  // Custos Incorridos da Obra 1 (Atrium - Base Real PCO somando R$ 19.485.200,00)
+  // Custos Incorridos da Obra 1 (Atrium - Base Real PCO)
+  // Demais obras (Unique, Bela Vitta, etc.) recebem realizado financeiro exclusivamente via Relatório Financeiro ERP
   ...ATRIUM_PCO_INCURRED_COSTS,
-
-  {
-    id: 'cost-4',
-    work_id: 'work-2',
-    stage_id: 'stage-2-1',
-    external_id: 'ERP-FIN-6550',
-    date: '2026-01-15',
-    cost_center: 'CC-201-FUND',
-    category: 'empreiteiro',
-    supplier_name: 'Geotecnia & Estacas do Sul Ltda',
-    document_number: 'NF-e 044.102',
-    description: 'Execução de estacas hélice contínua e bloco de coroamento',
-    gross_value: 840000,
-    discounts: 0,
-    taxes: 42000,
-    net_value: 840000,
-    payment_status: 'pago',
-    source_batch_id: 'batch-demo-2',
-    created_at: '2026-01-16T11:00:00Z',
-  },
 ];
 
 export const INITIAL_REVENUES: Revenue[] = [
@@ -998,19 +979,6 @@ export const INITIAL_REVENUES: Revenue[] = [
     received_value: 3750000,
     status: 'recebido',
     created_at: '2026-02-28T18:00:00Z',
-  },
-  {
-    id: 'rev-4',
-    work_id: 'work-2',
-    external_id: 'ERP-REC-201',
-    date: '2026-01-20',
-    document_number: 'MED-01-NF 0019',
-    description: 'Medição 01 - Fundações e infraestrutura concluídas',
-    contracted_value: 8900000,
-    recognized_value: 1780000,
-    received_value: 1780000,
-    status: 'recebido',
-    created_at: '2026-01-20T15:00:00Z',
   },
 ];
 

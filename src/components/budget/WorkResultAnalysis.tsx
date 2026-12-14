@@ -61,6 +61,7 @@ export const WorkResultAnalysis: React.FC<WorkResultAnalysisProps> = ({ work: pr
   const {
     works,
     stages,
+    budgetAccounts,
     revenues,
     incurredCosts,
     customDeParaRules,
@@ -70,6 +71,7 @@ export const WorkResultAnalysis: React.FC<WorkResultAnalysisProps> = ({ work: pr
     getWorkMeasurementCompetency,
   } = useData();
   const currentWork = propWork || works.find(w => w.id === 'work-1' || w.code === 'OBR-001' || w.name.toLowerCase().includes('atrium')) || works[0];
+  const isAtriumWork = currentWork?.id === 'work-1' || currentWork?.code === 'OBR-001';
 
   // Carrega e sincroniza as unidades reais do módulo Comercial (vendasgeral.xlsx / Supabase)
   const [commercialUnits, setCommercialUnits] = useState<CommercialUnit[]>(() => {
@@ -164,6 +166,11 @@ export const WorkResultAnalysis: React.FC<WorkResultAnalysisProps> = ({ work: pr
 
   // Motor de Cálculo Dinâmico de Toda a DRE (Receitas, Deduções, Custos Civis, Mão de Obra e Despesas)
   // com suporte simultâneo à Visão de Orçamento Total e Visão de Medição EAP
+  const workBudgetAccounts = useMemo(
+    () => (budgetAccounts || []).filter((b) => b.work_id === currentWork.id),
+    [budgetAccounts, currentWork.id]
+  );
+
   const dynamicDreData = useMemo(() => {
     return computeDynamicDre(
       ATRIUM_DRE_LINES,
@@ -172,9 +179,14 @@ export const WorkResultAnalysis: React.FC<WorkResultAnalysisProps> = ({ work: pr
       revenues,
       customDeParaRules,
       currentWork.id,
-      stages
+      stages,
+      workBudgetAccounts,
+      {
+        vgvTotal: currentWork?.vgv_total,
+        contractValue: currentWork?.contract_value,
+      }
     );
-  }, [incurredCosts, revenues, customDeParaRules, currentWork.id, stages]);
+  }, [incurredCosts, revenues, customDeParaRules, currentWork.id, currentWork?.vgv_total, currentWork?.contract_value, stages, workBudgetAccounts]);
 
   const summary = dynamicDreData.summary;
   const measuredSummary = dynamicDreData.measuredSummary;
@@ -215,8 +227,8 @@ export const WorkResultAnalysis: React.FC<WorkResultAnalysisProps> = ({ work: pr
       if (r.date && r.date.slice(0, 10) > maxEntryDate) maxEntryDate = r.date.slice(0, 10);
     });
 
-    let financialMonthLabel = isAtrium ? 'SET/2026' : 'ATUAL';
-    let latestEntryDateBR = isAtrium ? '30/09/2026' : '—';
+    let financialMonthLabel = isAtrium ? 'SET/2026' : 'Aguardando ERP';
+    let latestEntryDateBR = isAtrium ? '30/09/2026' : 'Sem importação';
     if (maxEntryDate) {
       latestEntryDateBR = formatDateBR(maxEntryDate);
       const parts = maxEntryDate.split('-');
@@ -280,6 +292,17 @@ export const WorkResultAnalysis: React.FC<WorkResultAnalysisProps> = ({ work: pr
 
   return (
     <div className="space-y-6 animate-in fade-in duration-300">
+      {/* Aviso explícito quando a obra ainda não possui Relatório Financeiro ERP importado */}
+      {!isAtriumWork && !dynamicDreData.hasDynamicData && (
+        <div className="p-3.5 rounded-2xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 flex items-start gap-3 text-xs text-sky-900 dark:text-sky-200">
+          <Info className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold">Realizado financeiro zerado (R$ 0,00) para {currentWork.name}:</span>{' '}
+            nenhum lançamento do Relatório Financeiro ERP foi importado para esta obra até o momento. Os valores realizados serão preenchidos exclusivamente via importação do relatório do ERP, preservando o orçamento base e o avanço físico da EAP.
+          </div>
+        </div>
+      )}
+
       {/* SELETOR DE MODO DE COMPARAÇÃO DO ORÇAMENTO E QUADRO DE REFERÊNCIA DA MEDIÇÃO EAP (MÊS & VALORES EM R$) */}
       <div className="p-4 bg-gradient-to-r from-slate-900 via-slate-900/95 to-slate-900 border border-slate-700/80 rounded-2xl shadow-sm space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -747,6 +770,11 @@ export const WorkResultAnalysis: React.FC<WorkResultAnalysisProps> = ({ work: pr
           {selectedDreLine && (
             <DreAccountEntriesCard
               line={selectedDreLine}
+              workId={currentWork.id}
+              workName={currentWork.name}
+              incurredCosts={incurredCosts}
+              revenues={revenues}
+              customDeParaRules={customDeParaRules}
               onClose={() => setSelectedDreLine(null)}
             />
           )}

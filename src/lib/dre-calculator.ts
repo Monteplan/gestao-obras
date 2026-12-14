@@ -3,7 +3,7 @@ import { DeParaRule, findDeParaRule } from './atrium-real-data';
 import { ATRIUM_PCO_STAGES } from './atrium-pco-data';
 import { ATRIUM_BASE_ORCAMENTO_ITEMS } from './atrium-base-orcamento';
 import { calculateWeightedProgress } from './utils';
-import { IncurredCost, Revenue, Stage } from '../types';
+import { BudgetAccount, IncurredCost, Revenue, Stage } from '../types';
 
 /**
  * Normaliza o nome da conta para comparação insensível a acentos, maiúsculas e caracteres especiais
@@ -91,7 +91,9 @@ export function computeDynamicDre(
   revenues: Revenue[],
   customRules: DeParaRule[] = [],
   workId: string = 'work-1',
-  stages: Stage[] = []
+  stages: Stage[] = [],
+  workBudgetAccounts: BudgetAccount[] = [],
+  workContext?: { vgvTotal?: number; contractValue?: number }
 ): {
   lines: DreItem[];
   summary: typeof ATRIUM_DRE_SUMMARY;
@@ -126,46 +128,91 @@ export function computeDynamicDre(
     stageProgressMap.set(normalizeAccount(s.name), s.progress_percent || 0);
     if (s.code) {
       stageProgressMap.set(s.code, s.progress_percent || 0);
+      stageProgressMap.set(s.code.trim().toUpperCase(), s.progress_percent || 0);
     }
   });
 
-  // 1º DE-PARA OFICIAL: BASE ORÇAMENTO (298 itens) -> CONTAS FINANCEIRAS / ERP
-  // Cada item do orçamento da obra já possui a sua respectiva conta financeira (erpAccount)
-  // e o seu grupo construtivo da EAP (stageGroup) e código de subetapa (code)
-  const baseOrcamentoByAccount = new Map<string, { totalBudget: number; measuredBudget: number }>();
+  // 1º DE-PARA OFICIAL: BASE ORÇAMENTO -> CONTAS FINANCEIRAS / ERP
+  // Para o Atrium (work-1), usa ATRIUM_BASE_ORCAMENTO_ITEMS; para as demais obras (Unique, Bela Vitta, etc.),
+  // usa exclusivamente o orçamento importado da própria obra (workBudgetAccounts), nunca o do Atrium!
+  const baseOrcamentoByAccount = new Map<
+    string,
+    { label: string; totalBudget: number; measuredBudget: number; isSalary: boolean }
+  >();
 
-  ATRIUM_BASE_ORCAMENTO_ITEMS.forEach((it) => {
-    const normSub = normalizeAccount(it.substageName);
-    const normGroup = normalizeAccount(it.stageGroup);
-    const macroCode = it.code ? it.code.split('.')[0] + '.0' : '';
+  if (isAtrium) {
+    ATRIUM_BASE_ORCAMENTO_ITEMS.forEach((it) => {
+      const normSub = normalizeAccount(it.substageName);
+      const normGroup = normalizeAccount(it.stageGroup);
+      const macroCode = it.code ? it.code.split('.')[0] + '.0' : '';
 
-    // Prioriza SEMPRE o apontamento analítico da subetapa específica apontada na EAP ou na base oficial
-    // Se o item tem medição analítica própria (confrontar.xlsx), respeita ela estritamente (inclusive 0%)
-    let progress: number;
-    let itemMeasured: number;
+      let progress: number;
+      let itemMeasured: number;
 
-    if (it.measuredPercent !== undefined) {
-      progress = it.measuredPercent;
-      itemMeasured =
-        it.measuredAmount !== undefined
-          ? it.measuredAmount
-          : (it.budgetAmount || 0) * (progress / 100);
-    } else {
-      progress =
-        (it.code ? stageProgressMap.get(it.code) : undefined) ??
-        stageProgressMap.get(normSub) ??
+      if (it.measuredPercent !== undefined) {
+        progress = it.measuredPercent;
+        itemMeasured =
+          it.measuredAmount !== undefined
+            ? it.measuredAmount
+            : (it.budgetAmount || 0) * (progress / 100);
+      } else {
+        progress =
+          (it.code ? stageProgressMap.get(it.code) : undefined) ??
+          stageProgressMap.get(normSub) ??
+          (macroCode ? stageProgressMap.get(macroCode) : undefined) ??
+          stageProgressMap.get(normGroup) ??
+          globalProgress;
+        itemMeasured = (it.budgetAmount || 0) * (progress / 100);
+      }
+
+      const normAcc = normalizeAccount(it.erpAccount);
+      const prev = baseOrcamentoByAccount.get(normAcc) || {
+        label: it.erpAccount,
+        totalBudget: 0,
+        measuredBudget: 0,
+        isSalary: normAcc.includes('salario'),
+      };
+      prev.totalBudget += it.budgetAmount || 0;
+      prev.measuredBudget += itemMeasured;
+      baseOrcamentoByAccount.set(normAcc, prev);
+    });
+  } else {
+    const ownAccounts = (workBudgetAccounts || []).filter((a) => !a.work_id || a.work_id === workId);
+    ownAccounts.forEach((acc) => {
+      const rawErp = (acc.erp_account || '').trim();
+      const rule = rawErp ? findDeParaRule(rawErp, customRules) : undefined;
+      const targetLabel = rule ? rule.adjustedAccount : rawErp || 'OUTROS CUSTOS DE OBRA (SEM VÍNCULO ERP)';
+      const normAcc = normalizeAccount(targetLabel);
+      const normDesc = normalizeAccount(acc.description);
+      const normGroup = normalizeAccount(acc.group_etapa || '');
+      const cleanCode = (acc.code || '').trim().toUpperCase();
+      const macroCode = cleanCode.includes('.') ? cleanCode.split('.')[0] + '.0' : '';
+
+      const progress =
+        (cleanCode ? stageProgressMap.get(cleanCode) : undefined) ??
+        stageProgressMap.get(normDesc) ??
         (macroCode ? stageProgressMap.get(macroCode) : undefined) ??
         stageProgressMap.get(normGroup) ??
-        globalProgress;
-      itemMeasured = (it.budgetAmount || 0) * (progress / 100);
-    }
+        (acc.progress_actual !== undefined ? Number(acc.progress_actual) : globalProgress);
 
-    const normAcc = normalizeAccount(it.erpAccount);
-    const prev = baseOrcamentoByAccount.get(normAcc) || { totalBudget: 0, measuredBudget: 0 };
-    prev.totalBudget += it.budgetAmount || 0;
-    prev.measuredBudget += itemMeasured;
-    baseOrcamentoByAccount.set(normAcc, prev);
-  });
+      const budgetAmt = Number(acc.total_amount || 0);
+      const itemMeasured = budgetAmt * (progress / 100);
+      const isSalary =
+        normAcc.includes('salario') ||
+        normAcc.includes('maodeobra') ||
+        String(acc.expense_type || '').toUpperCase().includes('MÃO DE OBRA');
+
+      const prev = baseOrcamentoByAccount.get(normAcc) || {
+        label: targetLabel,
+        totalBudget: 0,
+        measuredBudget: 0,
+        isSalary,
+      };
+      prev.totalBudget += budgetAmt;
+      prev.measuredBudget += itemMeasured;
+      baseOrcamentoByAccount.set(normAcc, prev);
+    });
+  }
 
   const getLineMeasuredData = (lineName: string, category: string, orcadoTotal: number): { percent: number; medido: number } => {
     const norm = normalizeAccount(lineName);
@@ -236,16 +283,45 @@ export function computeDynamicDre(
   }
 
   // 2. Clona e atualiza todas as contas analíticas (folhas) com ambas as visões
+  // REGRA CRÍTICA: Para obras diferentes do Atrium (ex.: Bela Vitta, Unique), o realizado financeiro vem
+  // EXCLUSIVAMENTE de lançamentos reais do ERP (workCosts/workRevenues). Se não houver ERP importado, realizado = 0!
+  const allowStaticAtriumFallback = isAtrium && !hasDynamicData;
+  const matchedNonAtriumBudgetKeys = new Set<string>();
+
   const updatedLines: DreItem[] = baseLines.map((line) => {
     const cloned = { ...line };
+    const lineKey = normalizeAccount(cloned.name);
+
+    // Para obras não-Atrium, substitui o orçamento estático do Atrium pelo orçamento próprio da obra
+    if (!isAtrium) {
+      if (!cloned.isGroup && !cloned.isTotal) {
+        if (lineKey === normalizeAccount('RECEITA DE VENDAS DE IMÓVEIS')) {
+          cloned.orcado = workContext?.vgvTotal || 0;
+        } else if (
+          (cloned.category === 'custo_obra' || cloned.category === 'CUSTOS') &&
+          baseOrcamentoByAccount.has(lineKey)
+        ) {
+          cloned.orcado = baseOrcamentoByAccount.get(lineKey)!.totalBudget;
+          matchedNonAtriumBudgetKeys.add(lineKey);
+        } else {
+          cloned.orcado = 0;
+        }
+      } else {
+        cloned.orcado = 0;
+      }
+    }
+
     const measuredData = getLineMeasuredData(cloned.name, cloned.category, cloned.orcado);
     const measuredPercent = measuredData.percent;
     const orcadoMedido = measuredData.medido;
 
     if (!cloned.isGroup && !cloned.isTotal) {
-      const lineKey = normalizeAccount(cloned.name);
-      const realVal = hasDynamicData ? amountMap.get(lineKey) || 0 : cloned.realizado;
-      
+      const realVal = hasDynamicData
+        ? amountMap.get(lineKey) || 0
+        : allowStaticAtriumFallback
+        ? cloned.realizado
+        : 0;
+
       cloned.realizado = realVal;
       cloned.variacao = realVal - cloned.orcado;
       cloned.percentRealizado =
@@ -258,11 +334,59 @@ export function computeDynamicDre(
       cloned.percentDesempenhoMedido =
         orcadoMedido > 0 ? (realVal / orcadoMedido) * 100 : realVal > 0 ? 100 : 0;
     } else {
+      if (!isAtrium) {
+        cloned.realizado = 0;
+      }
       cloned.measuredPercent = measuredPercent;
       cloned.orcadoMedido = orcadoMedido;
     }
     return cloned;
   });
+
+  // Para obras não-Atrium, caso existam contas ERP no orçamento importado que não constavam nas linhas-modelo do Atrium,
+  // insere-as dinamicamente no subgrupo de Materiais/Serviços (ou Mão de Obra) para fechar 100% do orçamento da obra.
+  if (!isAtrium && baseOrcamentoByAccount.size > 0) {
+    const extraLeaves: Array<{ targetSubgroup: string; item: DreItem }> = [];
+    let extraSeq = 1;
+    baseOrcamentoByAccount.forEach((info, normAcc) => {
+      if (matchedNonAtriumBudgetKeys.has(normAcc) || info.totalBudget <= 0) return;
+      const realVal = hasDynamicData ? amountMap.get(normAcc) || 0 : 0;
+      const pctMed = info.totalBudget > 0 ? (info.measuredBudget / info.totalBudget) * 100 : 0;
+      const targetSubgroup = info.isSalary
+        ? 'CUSTO COM MÃO DE OBRA'
+        : 'MATERIAIS E SERVIÇOS DE EXECUÇÃO DE OBRA';
+      extraLeaves.push({
+        targetSubgroup,
+        item: {
+          id: `dre-extra-${workId}-${extraSeq++}`,
+          rowNumber: 900 + extraSeq,
+          name: info.label,
+          orcado: Number(info.totalBudget.toFixed(2)),
+          realizado: realVal,
+          variacao: realVal - info.totalBudget,
+          percentRealizado: info.totalBudget > 0 ? (realVal / info.totalBudget) * 100 : 0,
+          level: 3,
+          isGroup: false,
+          isTotal: false,
+          category: 'custo_obra',
+          subgroup: targetSubgroup,
+          measuredPercent: pctMed,
+          orcadoMedido: info.measuredBudget,
+          variacaoMedido: realVal - info.measuredBudget,
+          percentDesempenhoMedido: info.measuredBudget > 0 ? (realVal / info.measuredBudget) * 100 : 0,
+        },
+      });
+    });
+
+    extraLeaves.forEach(({ targetSubgroup, item }) => {
+      const subIdx = updatedLines.findIndex(
+        (l) => l.isGroup && l.level === 2 && normalizeAccount(l.name) === normalizeAccount(targetSubgroup)
+      );
+      if (subIdx >= 0) {
+        updatedLines.splice(subIdx + 1, 0, item);
+      }
+    });
+  }
 
   // 3. Recalcula Subgrupos (Nível 2) somando as contas analíticas filhas
   updatedLines
@@ -274,7 +398,11 @@ export function computeDynamicDre(
       );
       const sumRealizado = children.reduce((s, c) => s + (c.realizado || 0), 0);
       const sumOrcadoMedido = children.reduce((s, c) => s + (c.orcadoMedido || 0), 0);
+      const sumOrcado = children.reduce((s, c) => s + (c.orcado || 0), 0);
 
+      if (!isAtrium) {
+        group.orcado = sumOrcado;
+      }
       group.realizado = sumRealizado;
       group.variacao = sumRealizado - group.orcado;
       group.percentRealizado =
@@ -310,7 +438,7 @@ export function computeDynamicDre(
       const sumOrcado = leafItems.reduce((s, c) => s + (c.orcado || 0), 0);
 
       master.realizado = sumRealizado;
-      if (master.orcado === 0 && sumOrcado > 0) {
+      if (!isAtrium || (master.orcado === 0 && sumOrcado > 0)) {
         master.orcado = sumOrcado;
       }
       master.variacao = sumRealizado - master.orcado;
@@ -338,10 +466,10 @@ export function computeDynamicDre(
   const movCapLine = updatedLines.find((l) => l.name === 'MOVIMENTAÇÃO DE CAPITAL');
 
   // 1. Receita Líquida
-  const recVal = recLine ? recLine.realizado : (hasDynamicData ? totalRevenuesSum : baseSummary.receita.realizadoBruto);
-  const dedVal = dedLine ? dedLine.realizado : baseSummary.receita.deducoesRealizado;
-  const custoObraVal = custoObraLine ? custoObraLine.realizado : baseSummary.custoObra.realizado;
-  const despVal = despLine ? despLine.realizado : baseSummary.despesas.realizado;
+  const recVal = recLine ? recLine.realizado : (hasDynamicData ? totalRevenuesSum : (allowStaticAtriumFallback ? baseSummary.receita.realizadoBruto : 0));
+  const dedVal = dedLine ? dedLine.realizado : (allowStaticAtriumFallback ? baseSummary.receita.deducoesRealizado : 0);
+  const custoObraVal = custoObraLine ? custoObraLine.realizado : (allowStaticAtriumFallback ? baseSummary.custoObra.realizado : 0);
+  const despVal = despLine ? despLine.realizado : (allowStaticAtriumFallback ? baseSummary.despesas.realizado : 0);
   const recLiquida = recVal - dedVal;
 
   const recLiquidaReal = (recLine?.realizado || 0) - (dedLine?.realizado || 0);
@@ -412,93 +540,129 @@ export function computeDynamicDre(
   const mktLine = updatedLines.find((l) => l.name === 'DESPESAS COMERCIAIS E MARKETING');
   const admSedeLine = updatedLines.find((l) => l.name === 'DESPESAS ADMINISTRATIVAS');
 
+  const safePct = (num: number, den: number) => (den > 0 ? (num / den) * 100 : 0);
+
+  const recOrcBruto = isAtrium ? baseSummary.receita.orcadoBruto : (recLine?.orcado || workContext?.vgvTotal || 0);
+  const dedOrc = isAtrium ? baseSummary.receita.deducoesOrcado : (dedLine?.orcado || 0);
+  const recLiquidaOrcSummary = recOrcBruto - dedOrc;
+  const custoObraOrcSummary = isAtrium
+    ? baseSummary.custoObra.orcado
+    : (custoObraLine?.orcado || workContext?.contractValue || 0);
+  const despOrcSummary = isAtrium ? baseSummary.despesas.orcado : (despLine?.orcado || 0);
+
+  const matServOrc = isAtrium ? baseSummary.custoObra.materiaisServicos.orcado : (matServLine?.orcado || 0);
+  const maoDeObraOrc = isAtrium ? baseSummary.custoObra.maoDeObra.orcado : (maoDeObraLine?.orcado || 0);
+  const admObraOrc = isAtrium ? baseSummary.custoObra.admObra.orcado : (admObraLine?.orcado || 0);
+  const terrenosOrc = isAtrium ? baseSummary.custoObra.terrenosLegalizacoes.orcado : (terrenosLine?.orcado || 0);
+
+  const comissoesOrc = isAtrium ? baseSummary.despesas.comissoesVendas.orcado : (comissoesLine?.orcado || 0);
+  const mktOrc = isAtrium ? baseSummary.despesas.comerciaisMkt.orcado : (mktLine?.orcado || 0);
+  const admSedeOrc = isAtrium ? baseSummary.despesas.administrativasSede.orcado : (admSedeLine?.orcado || 0);
+
+  const matServReal = matServLine ? matServLine.realizado : (allowStaticAtriumFallback ? baseSummary.custoObra.materiaisServicos.realizado : 0);
+  const maoDeObraReal = maoDeObraLine ? maoDeObraLine.realizado : (allowStaticAtriumFallback ? baseSummary.custoObra.maoDeObra.realizado : 0);
+  const admObraReal = admObraLine ? admObraLine.realizado : (allowStaticAtriumFallback ? baseSummary.custoObra.admObra.realizado : 0);
+  const terrenosReal = terrenosLine ? terrenosLine.realizado : (allowStaticAtriumFallback ? baseSummary.custoObra.terrenosLegalizacoes.realizado : 0);
+  const comissoesReal = comissoesLine ? comissoesLine.realizado : (allowStaticAtriumFallback ? baseSummary.despesas.comissoesVendas.realizado : 0);
+  const mktReal = mktLine ? mktLine.realizado : (allowStaticAtriumFallback ? baseSummary.despesas.comerciaisMkt.realizado : 0);
+  const admSedeReal = admSedeLine ? admSedeLine.realizado : (allowStaticAtriumFallback ? baseSummary.despesas.administrativasSede.realizado : 0);
+
+  const resOpOrcSummary = isAtrium
+    ? baseSummary.resultadoFinanceiro.resultadoOperacionalOrcado
+    : recLiquidaOrcSummary - custoObraOrcSummary - despOrcSummary;
+
   const updatedSummary = {
     ...baseSummary,
     receita: {
       ...baseSummary.receita,
+      orcadoBruto: recOrcBruto,
       realizadoBruto: recVal,
-      variacaoBruta: recVal - baseSummary.receita.orcadoBruto,
-      percentBruto: (recVal / baseSummary.receita.orcadoBruto) * 100,
+      variacaoBruta: recVal - recOrcBruto,
+      percentBruto: safePct(recVal, recOrcBruto),
+      deducoesOrcado: dedOrc,
       deducoesRealizado: dedVal,
+      liquidaOrcado: recLiquidaOrcSummary,
       liquidaRealizado: recLiquida,
-      liquidaPercent: (recLiquida / baseSummary.receita.liquidaOrcado) * 100,
+      liquidaPercent: safePct(recLiquida, recLiquidaOrcSummary),
     },
     custoObra: {
       ...baseSummary.custoObra,
+      orcado: custoObraOrcSummary,
       realizado: custoObraVal,
-      variacao: custoObraVal - baseSummary.custoObra.orcado,
-      percent: (custoObraVal / baseSummary.custoObra.orcado) * 100,
+      variacao: custoObraVal - custoObraOrcSummary,
+      percent: safePct(custoObraVal, custoObraOrcSummary),
       materiaisServicos: {
         ...baseSummary.custoObra.materiaisServicos,
-        realizado: matServLine ? matServLine.realizado : baseSummary.custoObra.materiaisServicos.realizado,
-        percent: matServLine && baseSummary.custoObra.materiaisServicos.orcado > 0
-          ? (matServLine.realizado / baseSummary.custoObra.materiaisServicos.orcado) * 100
-          : 0,
+        orcado: matServOrc,
+        realizado: matServReal,
+        percent: safePct(matServReal, matServOrc),
       },
       maoDeObra: {
         ...baseSummary.custoObra.maoDeObra,
-        realizado: maoDeObraLine ? maoDeObraLine.realizado : baseSummary.custoObra.maoDeObra.realizado,
-        percent: maoDeObraLine && baseSummary.custoObra.maoDeObra.orcado > 0
-          ? (maoDeObraLine.realizado / baseSummary.custoObra.maoDeObra.orcado) * 100
-          : 0,
+        orcado: maoDeObraOrc,
+        realizado: maoDeObraReal,
+        percent: safePct(maoDeObraReal, maoDeObraOrc),
       },
       admObra: {
         ...baseSummary.custoObra.admObra,
-        realizado: admObraLine ? admObraLine.realizado : baseSummary.custoObra.admObra.realizado,
-        percent: admObraLine && baseSummary.custoObra.admObra.orcado > 0
-          ? (admObraLine.realizado / baseSummary.custoObra.admObra.orcado) * 100
-          : 0,
+        orcado: admObraOrc,
+        realizado: admObraReal,
+        percent: safePct(admObraReal, admObraOrc),
       },
       terrenosLegalizacoes: {
         ...baseSummary.custoObra.terrenosLegalizacoes,
-        realizado: terrenosLine ? terrenosLine.realizado : baseSummary.custoObra.terrenosLegalizacoes.realizado,
-        percent: terrenosLine && baseSummary.custoObra.terrenosLegalizacoes.orcado > 0
-          ? (terrenosLine.realizado / baseSummary.custoObra.terrenosLegalizacoes.orcado) * 100
-          : 0,
+        orcado: terrenosOrc,
+        realizado: terrenosReal,
+        percent: safePct(terrenosReal, terrenosOrc),
       },
     },
     despesas: {
       ...baseSummary.despesas,
+      orcado: despOrcSummary,
       realizado: despVal,
-      variacao: despVal - baseSummary.despesas.orcado,
-      percent: (despVal / baseSummary.despesas.orcado) * 100,
+      variacao: despVal - despOrcSummary,
+      percent: safePct(despVal, despOrcSummary),
       impostosReceita: {
         ...baseSummary.despesas.impostosReceita,
+        orcado: dedOrc,
         realizado: dedVal,
-        percent: (dedVal / baseSummary.despesas.impostosReceita.orcado) * 100,
+        percent: safePct(dedVal, dedOrc),
       },
       comissoesVendas: {
         ...baseSummary.despesas.comissoesVendas,
-        realizado: comissoesLine ? comissoesLine.realizado : baseSummary.despesas.comissoesVendas.realizado,
-        percent: comissoesLine && baseSummary.despesas.comissoesVendas.orcado > 0
-          ? (comissoesLine.realizado / baseSummary.despesas.comissoesVendas.orcado) * 100
-          : 0,
+        orcado: comissoesOrc,
+        realizado: comissoesReal,
+        percent: safePct(comissoesReal, comissoesOrc),
       },
       comerciaisMkt: {
         ...baseSummary.despesas.comerciaisMkt,
-        realizado: mktLine ? mktLine.realizado : baseSummary.despesas.comerciaisMkt.realizado,
-        percent: mktLine && baseSummary.despesas.comerciaisMkt.orcado > 0
-          ? (mktLine.realizado / baseSummary.despesas.comerciaisMkt.orcado) * 100
-          : 0,
+        orcado: mktOrc,
+        realizado: mktReal,
+        percent: safePct(mktReal, mktOrc),
       },
       administrativasSede: {
         ...baseSummary.despesas.administrativasSede,
-        realizado: admSedeLine ? admSedeLine.realizado : baseSummary.despesas.administrativasSede.realizado,
-        percent: admSedeLine && baseSummary.despesas.administrativasSede.orcado > 0
-          ? (admSedeLine.realizado / baseSummary.despesas.administrativasSede.orcado) * 100
-          : 0,
+        orcado: admSedeOrc,
+        realizado: admSedeReal,
+        percent: safePct(admSedeReal, admSedeOrc),
       },
     },
     resultadoFinanceiro: {
       ...baseSummary.resultadoFinanceiro,
+      resultadoOperacionalOrcado: resOpOrcSummary,
       resultadoOperacionalRealizado: resOpReal,
+      margemOperacionalOrcada: safePct(resOpOrcSummary, recLiquidaOrcSummary),
       margemOperacionalRealizada: recLiquida > 0 ? (resOpReal / recLiquida) * 100 : 0,
+      resultadoNaoOperacionalRealizado: resNaoOpReal,
+      resultadoInvestimentoRealizado: resInvestReal,
+      resultadoCaixaOrcado: resMensalOrc,
+      resultadoCaixaRealizado: resMensalReal,
     },
   };
 
-  const recMedida = recLine ? recLine.orcadoMedido || 0 : (baseSummary.receita.orcadoBruto * (globalProgress / 100));
-  const custoObraMedido = custoObraLine ? custoObraLine.orcadoMedido || 0 : (baseSummary.custoObra.orcado * (globalProgress / 100));
-  const despMedido = despLine ? despLine.orcadoMedido || 0 : (baseSummary.despesas.orcado * (globalProgress / 100));
+  const recMedida = recLine ? recLine.orcadoMedido || 0 : (recOrcBruto * (globalProgress / 100));
+  const custoObraMedido = custoObraLine ? custoObraLine.orcadoMedido || 0 : (custoObraOrcSummary * (globalProgress / 100));
+  const despMedido = despLine ? despLine.orcadoMedido || 0 : (despOrcSummary * (globalProgress / 100));
 
   const measuredSummary: MeasuredSummary = {
     globalProgressPercent: globalProgress,

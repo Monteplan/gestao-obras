@@ -1,7 +1,10 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { DreItem } from '../../lib/atrium-dre-data';
 import { getEntriesForDreItem, RealEntry } from '../../lib/atrium-real-entries';
-import { formatBRL, formatPercent } from '../../lib/utils';
+import { DeParaRule, findDeParaRule } from '../../lib/atrium-real-data';
+import { normalizeAccount } from '../../lib/dre-calculator';
+import { IncurredCost, Revenue } from '../../types';
+import { formatBRL, formatPercent, formatDateBR } from '../../lib/utils';
 import {
   X,
   Search,
@@ -28,12 +31,25 @@ import {
 
 interface DreAccountEntriesCardProps {
   line: DreItem;
+  workId?: string;
+  workName?: string;
+  incurredCosts?: IncurredCost[];
+  revenues?: Revenue[];
+  customDeParaRules?: DeParaRule[];
   onClose: () => void;
 }
 
 type SortField = 'date_desc' | 'date_asc' | 'val_desc' | 'val_asc' | 'supplier_asc';
 
-export const DreAccountEntriesCard: React.FC<DreAccountEntriesCardProps> = ({ line, onClose }) => {
+export const DreAccountEntriesCard: React.FC<DreAccountEntriesCardProps> = ({
+  line,
+  workId = 'work-1',
+  workName,
+  incurredCosts = [],
+  revenues = [],
+  customDeParaRules = [],
+  onClose,
+}) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [sortOption, setSortOption] = useState<SortField>('date_desc');
   const [currentPage, setCurrentPage] = useState(1);
@@ -58,10 +74,67 @@ export const DreAccountEntriesCard: React.FC<DreAccountEntriesCardProps> = ({ li
     };
   }, [onClose]);
 
-  // Obtém todos os lançamentos da linha (diretos ou agregados caso seja grupo)
-  const allEntries = useMemo(() => {
-    return getEntriesForDreItem(line);
-  }, [line]);
+  // Obtém todos os lançamentos da linha (estritamente isolados para a obra selecionada!)
+  const allEntries = useMemo<RealEntry[]>(() => {
+    const isAtrium = !workId || workId === 'work-1';
+    if (isAtrium) {
+      return getEntriesForDreItem(line);
+    }
+
+    // Para demais obras (Bela Vitta, Unique, etc.), lê exclusivamente lançamentos reais do ERP desta obra
+    const targetNorm = normalizeAccount(line.name);
+    const results: RealEntry[] = [];
+
+    incurredCosts
+      .filter((c) => c.work_id === workId)
+      .forEach((c, idx) => {
+        const rawAcc = c.erp_account_code || c.description || '';
+        const rule = findDeParaRule(rawAcc, customDeParaRules);
+        const adjusted = rule ? rule.adjustedAccount : rawAcc;
+        const adjNorm = normalizeAccount(adjusted);
+        const matches = line.isGroup
+          ? line.category === 'custo_obra' || normalizeAccount(line.category) === 'custos' || adjNorm === targetNorm
+          : adjNorm === targetNorm;
+        if (!matches) return;
+        results.push({
+          id: c.id || `erp-cost-${idx}`,
+          account: adjusted,
+          doc: c.document_number || c.external_id || '-',
+          date: c.date ? formatDateBR(c.date) : '-',
+          supplier: c.supplier_name || 'Fornecedor ERP',
+          desc: c.description || rawAcc,
+          val: Number(c.net_value || c.gross_value || 0),
+          originalAccount: rawAcc,
+        });
+      });
+
+    revenues
+      .filter((r) => r.work_id === workId)
+      .forEach((r, idx) => {
+        const desc = (r.description || '').toLowerCase();
+        const adjusted =
+          desc.includes('juros') || desc.includes('multa') || desc.includes('rendimento')
+            ? 'OUTRAS RECEITAS NÃO OPERACIONAIS'
+            : 'RECEITA DE VENDAS DE IMÓVEIS';
+        const adjNorm = normalizeAccount(adjusted);
+        const matches = line.isGroup
+          ? line.category === 'receita' || normalizeAccount(line.category) === 'receitas' || adjNorm === targetNorm
+          : adjNorm === targetNorm;
+        if (!matches) return;
+        results.push({
+          id: r.id || `erp-rev-${idx}`,
+          account: adjusted,
+          doc: r.document_number || r.external_id || '-',
+          date: r.date ? formatDateBR(r.date) : '-',
+          supplier: workName || 'Receita ERP',
+          desc: r.description || adjusted,
+          val: Number(r.recognized_value || r.contracted_value || 0),
+          originalAccount: adjusted,
+        });
+      });
+
+    return results;
+  }, [line, workId, workName, incurredCosts, revenues, customDeParaRules]);
 
   // Totalizadores gerais da conta
   const totalEntriesCount = allEntries.length;
